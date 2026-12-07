@@ -138,12 +138,17 @@ void VisionNode::startWorker() {
 }
 
 void VisionNode::workerLoop() {
+  FrameGuard input_guard(stale_timeout_s_ - adapter_config_.capture_latency_bound_s);
+  std::uint32_t active_generation = 0;
   try {
     while (worker_running_ && rclcpp::ok()) {
       cv::Mat frame;
       int64_t stamp_ns = 0;
       uint64_t seq = 0;
-      if (!camera_->waitNext(frame, stamp_ns, seq, 200)) {
+      std::uint32_t generation = 0;
+      if (!camera_->waitNext(frame, stamp_ns, seq, 200, &generation)) {
+        if (!camera_->running())
+          break;
         continue;
       }
       if (detect_every_n_ > 1 && (seq % static_cast<uint64_t>(detect_every_n_)) != 0) {
@@ -166,41 +171,41 @@ void VisionNode::workerLoop() {
         tuning_->poll(*pipeline_);
       }
 
-      const auto reset = camera_->resetCounter();
+      if (generation != active_generation) {
+        active_generation = generation;
+        input_guard.resetSource();
+        pipeline_->reset();
+      }
       const double mono =
           std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
               .count();
-      bool frame_current = false;
-      {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (reset != camera_reset_) {
-          camera_reset_ = reset;
-          frame_guard_.resetSource();
-          pipeline_->reset();
-        }
-        frame_current = frame_guard_.observe(stamp_ns, seq, systemNowNs(), mono);
-        frame_reason_ = frame_guard_.reason();
-      }
-      if (!frame_current)
-        continue;
-      if (frame.cols != intrinsics_.width || frame.rows != intrinsics_.height) {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        frame_guard_.invalidate("CAMERA_RESOLUTION_MISMATCH");
-        frame_reason_ = "CAMERA_RESOLUTION_MISMATCH";
-        continue;
-      }
-      TargetState state = pipeline_->process(frame, intrinsics_, stamp_ns);
-      state.frame_seq = seq; // 保留采集序号，跳帧检测不重编造连续序号。
+      const bool frame_current = input_guard.observe(stamp_ns, seq, systemNowNs(), mono);
+      TargetState state;
       cv::Mat debug;
-      if (publish_debug_image_ || tuning_) {
-        debug = pipeline_->drawDebug(frame);
+      if (frame_current) {
+        if (frame.cols != intrinsics_.width || frame.rows != intrinsics_.height) {
+          input_guard.invalidate("CAMERA_RESOLUTION_MISMATCH");
+        } else {
+          state = pipeline_->process(frame, intrinsics_, stamp_ns);
+          if (publish_debug_image_ || tuning_) {
+            debug = pipeline_->drawDebug(frame);
+          }
+          if (tuning_) {
+            tuning_->show(debug);
+          }
+        }
+      } else if (input_guard.reason() == "SOURCE_RESET_OR_TIME_REGRESSION") {
+        pipeline_->reset();
       }
-      if (tuning_) {
-        tuning_->show(debug);
-      }
+      state.stamp_ns = stamp_ns;
+      state.frame_seq = seq;
 
+      // Commit the guard and its processed frame together. The timer continues
+      // to use the previous frame's own freshness budget while processing runs.
       std::lock_guard<std::mutex> lock(state_mutex_);
-      latest_state_ = state;
+      frame_generation_ = generation;
+      frame_guard_ = input_guard;
+      latest_state_ = std::move(state);
       if (publish_debug_image_) {
         latest_debug_ = std::move(debug);
       }
@@ -208,18 +213,15 @@ void VisionNode::workerLoop() {
   } catch (const std::exception& error) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     frame_guard_.invalidate("IMAGE_PROCESSING_FAILED");
-    frame_reason_ = std::string("IMAGE_PROCESSING_FAILED: ") + error.what();
-    worker_running_ = false;
-    RCLCPP_ERROR(get_logger(), "%s", frame_reason_.c_str());
+    worker_error_ = std::string("IMAGE_PROCESSING_FAILED: ") + error.what();
+    RCLCPP_ERROR(get_logger(), "%s", worker_error_.c_str());
   }
+  worker_running_ = false;
 }
 
 void VisionNode::publishOnce() {
   TargetState state;
   cv::Mat debug;
-  const int64_t now_ns = systemNowNs();
-  const double mono =
-      std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   std::string reason;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -227,17 +229,23 @@ void VisionNode::publishOnce() {
     if (publish_debug_image_)
       debug = latest_debug_;
     adapter_config_.reset_counter = frame_guard_.resetCounter();
-    const bool fresh = frame_guard_.current(now_ns, mono) && camera_->connected() &&
-                       state.stamp_ns == frame_guard_.stamp() &&
-                       state.frame_seq == frame_guard_.sequence();
-    reason = fresh ? (state.detected ? "FRAME_CURRENT" : "TARGET_NOT_DETECTED")
-                   : "CAMERA_FRAME_STALE_OR_DISCONNECTED";
-    if (!fresh) {
-      if (!worker_running_ && frame_reason_.find("FAILED") != std::string::npos)
-        reason = frame_reason_;
+    const auto now_ns = systemNowNs();
+    const double mono =
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool connected = camera_->connected(frame_generation_);
+    if (connected && frame_guard_.current(now_ns, mono)) {
+      reason = state.detected ? "FRAME_CURRENT" : "TARGET_NOT_DETECTED";
+    } else {
+      reason = "CAMERA_FRAME_STALE_OR_DISCONNECTED";
+      if (!worker_error_.empty()) {
+        reason = worker_error_;
+      } else if (connected && frame_guard_.reason() != "FRAME_CURRENT") {
+        reason = frame_guard_.reason();
+      }
       state.detected = false;
       state.position_valid = false;
       state.velocity_valid = false;
+      debug.release();
     }
   }
   std_msgs::msg::String status;

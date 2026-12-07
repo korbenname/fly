@@ -45,6 +45,51 @@ class Setup:
 
 
 class VisionModeTests(unittest.TestCase):
+    def test_camera_observation_preserves_runtime_and_migrates_without_motion(self):
+        device = '/dev/v4l/by-id/usb-test-video-index0'
+        with tempfile.TemporaryDirectory() as folder:
+            old = Setup(folder)
+            target = Path(folder)/'target'
+            target.mkdir()
+            new = Setup(target)
+            runtime = old.dep/'runtime.yaml'
+            before = runtime.read_bytes()
+            modes.record_observation(old.entry, device)
+            self.assertEqual(runtime.read_bytes(), before)
+            _, params = modes.load_parameters(runtime, 'fc01_system')
+
+            modes.migrate(new.entry, old.entry)
+            for entry in (old.entry, new.entry):
+                current = modes.configured_mode(entry, params)
+                self.assertEqual(current['mode'], 'observe')
+                self.assertEqual(current['native_mode'], 'altitude')
+                self.assertIs(current['control_enabled'], False)
+                self.assertEqual(current['device_path'], device)
+                _, camera = modes.load_parameters(current['camera_path'], '/**')
+                self.assertEqual(camera['frame_fps'], 30)
+                self.assertFalse(camera['calibration_confirmed'])
+                with self.assertRaisesRegex(ValueError, '禁止开启'):
+                    modes.configured_mode(entry, dict(params, visual_navigation_enabled=True,
+                                                      px4_horizontal_enabled=True))
+
+    def test_observation_rejects_device_traversal_and_forged_control(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Setup(folder)
+            with self.assertRaisesRegex(ValueError, 'V4L2'):
+                modes.record_observation(fixture.entry, '/dev/v4l/by-id/..')
+            modes.record_observation(fixture.entry, '/dev/video0')
+            mission = fixture.dep/'vision_mission.yaml'
+            data, params = modes.load_parameters(mission, 'fc01_mission')
+            params['control_enabled'] = True
+            mission.write_text(yaml.safe_dump(data))
+            record_path = fixture.dep/modes.MODE_FILE
+            record = json.loads(record_path.read_text())
+            record['mission_sha256'] = modes.sha(mission)
+            modes.atomic_json(record_path, record)
+            _, runtime = modes.load_parameters(fixture.dep/'runtime.yaml', 'fc01_system')
+            with self.assertRaisesRegex(ValueError, '不一致'):
+                modes.configured_mode(fixture.entry, runtime)
+
     def test_pending_track_is_software_only_and_does_not_claim_any_site_calibration(self):
         with tempfile.TemporaryDirectory() as d:
             f=Setup(d);before=copy.deepcopy(f.profile['fc01_system']['ros__parameters'])

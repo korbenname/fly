@@ -30,10 +30,16 @@ def main():
     parser.add_argument('--prefix', required=True, type=Path)
     parser.add_argument('--build-evidence', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--runtime-config', type=Path,
+                        default=ROOT / 'tests/fixtures/stage3_runtime_20261114.yaml')
+    parser.add_argument('--model-hover-thrust', type=float, default=0.5,
+                        help='normalized thrust that balances gravity in the synthetic model')
     parser.add_argument('--domain', type=int, default=181)
     parser.add_argument(
         '--scenario', choices=('normal', 'target_loss', 'no_vision', 'dds_loss'), default='normal'
     )
+    parser.add_argument('--hold-before-track', action='store_true',
+                        help='test point hold before tracking without an absolute waypoint')
     parser.add_argument(
         "--attitude-hz",
         type=float,
@@ -43,6 +49,8 @@ def main():
     args = parser.parse_args()
     if not 50.0 <= args.attitude_hz <= 400.0:
         parser.error("attitude-hz must be50..400")
+    if not 0.0 < args.model_hover_thrust <= 1.0:
+        parser.error('model-hover-thrust must be in (0, 1]')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     if not 1 <= args.domain <= 232:
@@ -479,7 +487,7 @@ def main():
         dt = min(0.03, now - last_step)
         last_step = now
         if armed:
-            speed += (9.80665 * (thrust / 0.5 - 1.0) - 1.4 * speed) * dt
+            speed += (9.80665 * (thrust / args.model_hover_thrust - 1.0) - 1.4 * speed) * dt
             h += speed * dt
             if h < 0:
                 h = speed = 0.0
@@ -523,8 +531,11 @@ def main():
             ipc = (output / 'service/test-ipc.jsonl').open()
         if ipc:
             while True:
+                offset = ipc.tell()
                 line = ipc.readline()
-                if not line:
+                if not line.endswith('\n'):
+                    # 监督器可能正在追加同一条 JSONL 记录，等换行后再消费。
+                    ipc.seek(offset)
                     break
                 state = json.loads(line)
                 state['_received'] = state.pop('_test_received')
@@ -591,7 +602,7 @@ def main():
         rclpy.spin_once(peer, timeout_sec=0.1)
         if any(n != peer.get_name() for n in peer.get_node_names()):
             raise RuntimeError('domain not empty')
-        params = yaml.safe_load((ROOT / 'tests/fixtures/stage3_runtime_20261114.yaml').read_text())
+        params = yaml.safe_load(args.runtime_config.read_text())
         p = params['fc01_system']['ros__parameters']
         p.update(
             visual_navigation_enabled=args.scenario != 'no_vision',
@@ -642,9 +653,9 @@ def main():
             mp['fc01_mission']['ros__parameters'].update(
                 control_enabled=True,
                 engage_mode='track',
-                horizontal_navigation_mode='waypoint',
-                waypoint_alignment_confirmed=True,
-                waypoint_alignment_origin_id='px4_local:0:0:0:0:0:0',
+                horizontal_navigation_mode='hold' if args.hold_before_track else 'waypoint',
+                waypoint_alignment_confirmed=not args.hold_before_track,
+                waypoint_alignment_origin_id='' if args.hold_before_track else 'px4_local:0:0:0:0:0:0',
                 navigation_waypoint_x=0.0,
                 navigation_waypoint_y=0.3,
                 camera_extrinsics_confirmed=True,
@@ -713,6 +724,21 @@ def main():
         event('synthetic_px4_offboard_confirmed')
         until(lambda: state.get('phase') == 'THRUST_RAMP', 3, 'ramp')
         ramp_at = time.monotonic()
+        if args.hold_before_track and args.scenario != 'no_vision':
+            camera_on = have_target = True
+            target_side = 75
+            event('image_target_during_takeoff', pixel_x=395)
+            until(
+                lambda: any(o['tracking'] and o['received'] >= ramp_at for o in observations),
+                3,
+                'camera detection during takeoff',
+            )
+            until(lambda: state.get('phase') == 'ASCEND', 4, 'early climb with target visible')
+            if any(e['valid'] for e in envelopes) or any(n['valid'] for n in navs):
+                raise RuntimeError('mission authorized movement with a target before height hold')
+            have_target = False
+            event('image_target_removed_during_climb')
+            checks.append('camera_detection_before_height_does_not_authorize_motion')
         until(lambda: state.get('phase') == 'HEIGHT_HOLD', 16, 'actual native liftoff and settling')
         until(lambda: native and native[-1].navigation_allowed, 3, 'measured native authorization')
         hold_at = time.monotonic()
@@ -722,13 +748,23 @@ def main():
             raise RuntimeError('preheight horizontal output')
         checks.append('manual_rc_px4_offboard_liftoff_settle_1_5m')
         if args.scenario != 'no_vision':
-            until(
-                lambda: state.get('visual_reason') == 'HORIZONTAL_WAYPOINT'
-                and targets[-1]['q'][2] < -0.001,
-                3,
-                'mission actual waypoint',
-            )
-            checks.append('real_bridge_mission_waypoint_native_wire')
+            if args.hold_before_track:
+                until(
+                    lambda: mission_status and state.get('visual_reason') == 'HORIZONTAL_POINT_HOLD',
+                    3,
+                    'mission point hold before target lock',
+                )
+                if 'WAYPOINT_ORIGIN_UNCONFIRMED' in json.loads(mission_status[-1])['missing']:
+                    raise RuntimeError('point-hold mission reports a waypoint origin dependency')
+                checks.append('real_bridge_mission_point_hold_without_waypoint_origin')
+            else:
+                until(
+                    lambda: state.get('visual_reason') == 'HORIZONTAL_WAYPOINT'
+                    and targets[-1]['q'][2] < -0.001,
+                    3,
+                    'mission actual waypoint',
+                )
+                checks.append('real_bridge_mission_waypoint_native_wire')
             camera_on = have_target = True
             target_side = 75
             event('image_target_right', pixel_x=395)
@@ -798,6 +834,15 @@ def main():
                 raise RuntimeError('no-vision height hold failed')
             checks.append('no_task_native_height_hold_observation')
         if args.scenario not in ('target_loss', 'dds_loss'):
+            exited_hold = next(
+                (row for row in states if row['_received'] >= hold_at
+                 and row.get('phase') != 'HEIGHT_HOLD'), None
+            )
+            if exited_hold or state.get('phase') != 'HEIGHT_HOLD':
+                last = exited_hold or state
+                raise RuntimeError(
+                    'nominal hold ended before LAND: ' + str(last.get('reason'))
+                )
             seq = send('LAND')
             event('normal_land_request')
             until(lambda: any(r.get('_test_request_id') == seq for r in states), 2, 'LAND reply')
@@ -964,6 +1009,7 @@ def main():
             else None
         ),
         altitude_model=dict(
+            hover_thrust=args.model_hover_thrust,
             max_overshoot_m=max((s['height'] - 1.5 for s in flight_samples), default=None),
             native_height_gate_time_from_ramp_s=hold_at - ramp_at if hold_at and ramp_at else None,
             hold_max_abs_error_m=max((abs(s['height'] - 1.5) for s in hold_samples), default=None),
@@ -1006,6 +1052,8 @@ def main():
         result=result,
         error=error,
         scenario=args.scenario,
+        hold_before_track=args.hold_before_track,
+        runtime_sha256=sha(output / 'runtime.yaml') if (output / 'runtime.yaml').exists() else None,
         checks=checks,
         events=events,
         metrics=metrics,

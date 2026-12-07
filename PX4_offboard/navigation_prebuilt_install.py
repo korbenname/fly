@@ -31,6 +31,7 @@ import tempfile
 import time
 
 SERVICE = 'fc01-navigation.service'
+AGENT_SERVICE = 'fc01-xrce-agent.service'
 MARKER = '# FC01_RC_NAVIGATION_MANUAL_ARM_20261028_V1'
 DROPIN = 'zzzz-fc01-prebuilt.conf'
 MANIFEST = 'ARM64_RELEASE.json'
@@ -610,7 +611,8 @@ def local_service_files(backend, service):
 
 
 def first_unit(backend, entry):
-    return (MARKER + '\n[Unit]\nDescription=FC01 manual RC navigation controller\nAfter=local-fs.target\n'
+    return (MARKER + '\n[Unit]\nDescription=FC01 manual RC navigation controller\n'
+            'After=local-fs.target ' + AGENT_SERVICE + '\n'
             '[Service]\nType=simple\nUser=' + backend.user + '\n'
             'Environment=' + systemd_quote('HOME=' + str(backend.home)) + '\n'
             'Environment=ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1\n'
@@ -694,15 +696,25 @@ def write_deployment(entry, config, mode, environment, manifest, backup):
 
 
 
-def migrate_vision_configuration(backend, entry, config, old_entry):
+def migrate_vision_configuration(backend, entry, config, old_entry, *, observe_camera=None):
     """显式视觉模式升级时搬迁经校验的现场配置；不查询相机、RC或DDS。
 
     旧目录保留不变，因而回退仍可使用原标定。新目录只接收已验证的文件，
     缺少可追溯现场配置明确在停旧前失败，不能用仓库候选值补造实机标定。
     """
-    if config['fc01_system']['ros__parameters'].get('visual_navigation_enabled') is not True:
-        return
     tool = entry/'navigation_vision_mode.py'
+    if observe_camera is not None:
+        if not tool.is_file():
+            raise InstallError('候选包不包含相机观察配置工具')
+        backend.run(['/usr/bin/python3', '-B', str(tool), 'prepare-observation',
+                     '--entry', str(entry), '--camera-device', observe_camera])
+        return
+    old_root = Path(old_entry or '')
+    mode_record = old_root/'deployment/vision_mode.json'
+    old_observe = (old_root.is_absolute() and mode_record.is_file()
+                   and json.loads(mode_record.read_text()).get('mode') == 'observe')
+    if not old_observe and config['fc01_system']['ros__parameters'].get('visual_navigation_enabled') is not True:
+        return
     if not tool.is_file() or not old_entry or not Path(old_entry).is_absolute():
         raise InstallError('视觉升级缺少可迁移配置工具或原版本目录，未停止旧服务')
     backend.run(['/usr/bin/python3', '-B', str(tool), 'migrate', '--entry', str(entry),
@@ -770,13 +782,15 @@ def software_ipc_stamp(backend, info, controller, *, since):
 
 
 def verify_vision_software(backend, entry, info, config, manifest):
-    """track安装只验本机辅助软件存活，不要求相机图像或任何飞机反馈。
+    """视觉安装只验本机辅助软件存活，不要求相机图像或任何飞机反馈。
 
     launch主进程活着不等于桥/相机/任务都活着。读取实际/proc的可执行路径和
     脚本参数，核实四个子节点均属于本服务的同一个launch进程树；旧JSON不能代替进程。
     """
     params = config['fc01_system']['ros__parameters']
-    if (params.get('visual_navigation_enabled') is not True
+    mode_record = entry/'deployment/vision_mode.json'
+    observe = mode_record.is_file() and json.loads(mode_record.read_text()).get('mode') == 'observe'
+    if ((not observe and params.get('visual_navigation_enabled') is not True)
             or not (entry/'target/src/fc01_mission/package.xml').is_file()):
         return
     value = json.loads((entry/'deployment/vision-runtime.json').read_text())
@@ -785,9 +799,11 @@ def verify_vision_software(backend, entry, info, config, manifest):
     stamp = value.get('receive_monotonic_ns')
     now = time.monotonic()*1e9
     main = int(info.get('MainPID') or 0)
-    expected_mode = 'position-track' if params.get('px4_takeoff_position_hold') is True else 'track'
+    expected_mode = 'observe' if observe else (
+        'position-track' if params.get('px4_takeoff_position_hold') is True else 'track')
     if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
             or value.get('mode') != expected_mode or value.get('enabled') is not True
+            or (observe and value.get('mission_control_enabled') is not False)
             or value.get('supervisor_pid') != main or value.get('boot_id') != backend.boot_id()
             or type(stamp) is not int or not 0 < stamp <= now or now-stamp > 3e9
             or value.get('error') or value.get('auxiliary_returncode') is not None):
@@ -798,7 +814,8 @@ def verify_vision_software(backend, entry, info, config, manifest):
     launch = backend.process(auxiliary)
     cli = str((entry/'install/bin/ros2').resolve())
     if (launch['uid'] != backend.uid or cli not in launch['argv'][:2]
-            or 'horizontal_first_test.launch.py' not in launch['argv']):
+            or 'horizontal_first_test.launch.py' not in launch['argv']
+            or (observe and 'control_enabled:=false' not in launch['argv'])):
         raise InstallError('track辅助launch路径或启动入口不匹配')
     names = ('install/lib/fc01_vision/fc01_vision_node',
              'install/lib/fc01_mission/px4_state_bridge',
@@ -1014,7 +1031,7 @@ def verify_original(backend, backup, record, *, timeout=STARTUP_ACCEPTANCE_SECON
         backend.sleep(.1)
 
 
-def install(archive, expected, backend):
+def install(archive, expected, backend, *, observe_camera=None):
     backend.check_host()
     # 生产Backend在同一次事务内将ldd集中到必经的config_check；测试替身仍各自记录调用。
     backend._installation_checks_follow = True
@@ -1043,6 +1060,14 @@ def install(archive, expected, backend):
         if installed.is_file():
             row = json.loads(installed.read_text())
             if own.is_file() and digest(own) == row.get('dropin_sha256'):
+                if observe_camera is not None:
+                    dep = entry/'deployment'
+                    mode_file = dep/'vision_mode.json'
+                    site_file = dep/'vision_site.json'
+                    if (not mode_file.is_file() or not site_file.is_file()
+                            or json.loads(mode_file.read_text()).get('mode') != 'observe'
+                            or json.loads(site_file.read_text()).get('device_path') != observe_camera):
+                        raise InstallError('已安装版本的观察设备不同；重复安装保留当前配置')
                 env = json.loads((entry/'deployment/environment.json').read_text())
                 if digest(entry/'deployment/runtime.yaml') != row['runtime_sha256']:
                     raise InstallError('继承参数被修改，重复安装不覆盖')
@@ -1109,7 +1134,8 @@ def install(archive, expected, backend):
         if record['runtime_sha256'] != runtime_hash:
             raise InstallError('原参数在备份期间变化，未切换')
         write_deployment(entry, config, mode, environment, manifest, backup)
-        migrate_vision_configuration(backend, entry, config, service.get('WorkingDirectory'))
+        migrate_vision_configuration(backend, entry, config, service.get('WorkingDirectory'),
+                                     observe_camera=observe_camera)
         backend.config_check(entry, manifest, entry/'deployment/runtime.yaml', environment)
         # 有限启动预算与实测软件初始化匹配；停服安全链仍保持原TimeoutStopSec/无强杀合同。
         dropin = ('[Service]\nExecStart=\nExecStart=/bin/bash '+systemd_quote(entry/'prebuilt_boot.sh')
@@ -1334,9 +1360,13 @@ def main(argv=None):
     parser.add_argument('--expected-sha256')
     parser.add_argument('--rollback',type=Path)
     parser.add_argument('--status',action='store_true')
+    parser.add_argument('--observe-camera', metavar='/dev/v4l/by-id/DEVICE',
+                        help='启动未标定的相机观察；原生运行参数保持不变，任务控制关闭')
     args=parser.parse_args(argv)
     try:
         backend=Backend()
+        if args.observe_camera is not None and (args.archive is None or args.status or args.rollback):
+            parser.error('--observe-camera 仅用于安装')
         if args.status:
             print(json.dumps(status(backend),ensure_ascii=False,indent=2));return 0
         if bool(args.rollback)==bool(args.archive):
@@ -1346,7 +1376,8 @@ def main(argv=None):
         with lock.open('a') as stream:
             fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
             print('FC01：维护切换适用于落地、拆桨、飞控断电；安装成功不等于飞行就绪。',flush=True)
-            result=rollback(args.rollback,backend) if args.rollback else install(args.archive,args.expected_sha256,backend)
+            result=rollback(args.rollback,backend) if args.rollback else install(
+                args.archive,args.expected_sha256,backend,observe_camera=args.observe_camera)
         print(json.dumps(result,ensure_ascii=False,indent=2))
         if args.archive:
             print('FC01_PREBUILT_INSTALL_OK entry='+result['entry']+' service_pid='+str(result['service_pid'])+' controller_pid='+str(result['controller_pid']))

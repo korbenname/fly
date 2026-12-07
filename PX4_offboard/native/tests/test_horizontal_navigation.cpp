@@ -284,8 +284,11 @@ static void callback_order_and_selected_dependency() {
   // 普通切换的刹停期限在最终发布边界也要重查，不能靠计算开始时未超期续发。
   auto nav = input();
   nav.navigation.valid = true;
+  nav.navigation.mode = v::Mode::Cruise;
+  nav.navigation.position_valid = true;
+  nav.navigation.position = {.5, 0, 0};
   h::Controller transition(config());
-  need(transition.step(nav, 10, 1.5, 0, .05).active, "navhold beforewithdraw");
+  need(transition.step(nav, 10, 1.5, 0, .05).active, "waypoint before withdrawal");
   advance(nav, 10.05);
   nav.navigation.valid = false;
   need(transition.step(nav, 10.05, 1.5, 0, .05).active, "transitionbrake start");
@@ -295,6 +298,9 @@ static void callback_order_and_selected_dependency() {
   h::Controller expiry(long_ttl);
   nav = input();
   nav.navigation.valid = true;
+  nav.navigation.mode = v::Mode::Cruise;
+  nav.navigation.position_valid = true;
+  nav.navigation.position = {.5, 0, 0};
   need(expiry.step(nav, 10, 1.5, 0, .05).active, "expiry navstart");
   advance(nav, 10.05);
   nav.navigation.valid = false;
@@ -322,6 +328,29 @@ static void suspended_height_authority() {
   in.velocity.valid = false;
   need(controller.step(in, 10.15, 1.5, 0, .05, false).request_land,
        "trackingloss despite noheightauthority immediately requestsdescent");
+}
+static void point_hold_height_recovery() {
+  auto in = input();
+  in.navigation.valid = true;
+  h::Controller controller(config());
+  need(controller.step(in, 10., 1.5, 0., .05).active, "start point hold");
+  in.navigation.valid = false;
+  for (int tick = 1; tick <= 10; ++tick) {
+    const double now = 10. + tick * .05;
+    advance(in, now);
+    const auto suspended = controller.step(in, now, 1.5, 0., .05, false);
+    need(!suspended.active && !suspended.request_land && !controller.current(in, now),
+         "withdrawing a stationary HOLD during resettling must only suspend horizontal output");
+  }
+  advance(in, 10.55);
+  in.navigation.valid = true;
+  const auto resumed = controller.step(in, 10.55, 1.5, 0., .05);
+  need(resumed.active && resumed.mode == v::Mode::Hold && !resumed.request_land,
+       "fresh HOLD can resume after settling");
+  advance(in, 10.6);
+  in.actual.valid = false;
+  need(controller.step(in, 10.6, 1.5, 0., .05).request_land,
+       "invalid PX4 feedback during legacy hold still requests protected descent");
 }
 static void position_mission_authority() {
   auto in = input();
@@ -364,6 +393,7 @@ int main() {
   boundary_and_bounds();
   callback_order_and_selected_dependency();
   suspended_height_authority();
+  point_hold_height_recovery();
   position_mission_authority();
   std::cout << "HORIZONTAL_NAVIGATION_PASS\n";
 }

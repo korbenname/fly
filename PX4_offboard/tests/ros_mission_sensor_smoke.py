@@ -288,11 +288,15 @@ def main():
         checks.append('cached_terminal_demand_latched_off_after_invalid_target_and_recovery')
         spin(.25)
         assert commands and all(not m.valid and m.vx==m.vy==m.vz==m.wz==0. for m in commands)
-        assert status and 'WAYPOINT_ORIGIN_UNCONFIRMED' in status[-1]['missing']
+        assert status and 'WAYPOINT_ORIGIN_UNCONFIRMED' not in status[-1]['missing']
         assert not any(t.startswith('/fmu/in/') and node.count_publishers(t)
                        for t,_ in node.get_topic_names_and_types())
         assert 'fc01_system' not in node.get_node_names()
-        checks.append('default_disabled_zero_invalid_commands_and_unconfirmed_origin_status')
+        checks.append('default_hold_zero_invalid_commands_without_waypoint_origin_requirement')
+        mission.horizontal_navigation_mode = 'waypoint'
+        spin(.25)
+        assert 'WAYPOINT_ORIGIN_UNCONFIRMED' in status[-1]['missing']
+        checks.append('configured_waypoint_reports_unconfirmed_origin')
         result={'result':'PASS','checks':checks,'environment':'Ubuntu22.04 x86_64 Humble synthetic DDS and images',
                 'hardware_flight_test':False,'source_stamp_preserved':True,
                 'final_sensor_status':status[-1]}

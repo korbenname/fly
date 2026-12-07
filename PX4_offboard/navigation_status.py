@@ -44,54 +44,69 @@ def controller_state_current(row, *, age=None):
 
 
 # 把读取快照后经过的时间加到各话题自身年龄；不能用新显示刷新旧测量的TTL。
-def aircraft_feedback_current(state, elapsed):
-    """Advance native sample ages without extending their reported lifetimes."""
+def aircraft_feedback_issues(state, elapsed):
+    """Explain feedback rejections against the same limits used by the status view."""
     finite = lambda value: type(value) in (int, float) and math.isfinite(value)
-    # elapsed是监督器接收这条原生状态后累计的显示年龄，单位秒，不是Unix时间戳。
-    # 原生明确拒绝位先否决；缺字段也不能用默认0填补，后续必须具备每路完整timing。
     if not finite(elapsed) or elapsed < 0:
-        return False
-    if any(
-        state.get(name) is False
-        for name in (
-            'status_fresh',
-            'land_fresh',
-            'local_fresh',
-            'attitude_fresh',
-            'local_sample_fresh',
-            'attitude_sample_fresh',
-            'battery_fresh',
-            'source_clock_valid',
+        return ['原生快照年龄未知']
+    issues = [
+        label + '在原生快照中无效'
+        for name, label in (
+            ('status_fresh', '飞控状态'),
+            ('land_fresh', '接地反馈'),
+            ('local_fresh', '位置反馈'),
+            ('attitude_fresh', '姿态反馈'),
+            ('local_sample_fresh', '位置采样'),
+            ('attitude_sample_fresh', '姿态采样'),
+            ('battery_fresh', '电池反馈'),
+            ('source_clock_valid', '源消息时钟'),
         )
-    ):
-        return False
+        if state.get(name) is False
+    ]
     timings = state.get('source_timing')
     if not isinstance(timings, dict):
-        return False
-    # 每个关键反馈分别检查 envelope/receipt，局部位置和姿态还检查原样本及样本推进年龄。
-    for topic in ('status', 'land', 'local', 'attitude', 'flags', 'battery'):
+        return issues + ['原生快照缺少各路反馈时效']
+    age_labels = {'envelope_age_s': '消息', 'receipt_age_s': '接收',
+                  'sample_age_s': '原始采样', 'sample_progress_age_s': '采样推进'}
+    for topic, label in (
+        ('status', '飞控状态'), ('land', '接地'), ('local', '位置/垂直速度'),
+        ('attitude', '姿态'), ('flags', '失效保护'), ('battery', '电池'),
+    ):
         item = timings.get(topic)
         if not isinstance(item, dict):
-            return False
+            issues.append(label + '缺少时效记录')
+            continue
         timeout = item.get('timeout_s')
-        if (
-            not finite(timeout)
-            or timeout <= 0
-            or item.get('source_reason') != 'VALID'
-            or item.get('receipt_reason') != 'VALID'
-        ):
-            return False
+        if not finite(timeout) or timeout <= 0:
+            issues.append(label + '时效阈值无效')
+            continue
+        source = item.get('source_reason')
+        receipt = item.get('receipt_reason')
+        if source != 'VALID' or receipt != 'VALID':
+            issues.append(f'{label}原生拒绝（源={source or "未知"}，接收={receipt or "未知"}）')
+            continue
         names = ('envelope_age_s', 'receipt_age_s')
         if topic in ('local', 'attitude'):
             names += ('sample_age_s', 'sample_progress_age_s')
+        ages = {}
         for name in names:
             age = item.get(name)
             if not finite(age) or (name in ('receipt_age_s', 'sample_progress_age_s') and age < 0):
-                return False
+                issues.append(f'{label}{age_labels[name]}年龄无效')
+                break
             # 原生VALID允许源时钟略领先；负源年龄按0消耗显示寿命，不能借此延长TTL。
-            if max(0.0, age) + elapsed >= timeout:
-                return False
-    return True
+            ages[name] = max(0.0, age) + elapsed
+        else:
+            oldest = max(ages, key=ages.__getitem__)
+            if ages[oldest] >= timeout:
+                issues.append(f'{label}{age_labels[oldest]}到显示时过期'
+                              f'（{ages[oldest]:.3f}/{timeout:.3f} 秒）')
+    return issues
+
+
+def aircraft_feedback_current(state, elapsed):
+    """Advance native sample ages without extending their reported lifetimes."""
+    return not aircraft_feedback_issues(state, elapsed)
 
 
 # 根据明确观测列出等待原因；类型未知时不猜测档位、解锁或地面状态。
@@ -116,9 +131,14 @@ def preparation_wait_details(state):
     for topic, label in (('local', '位置/垂直速度'), ('attitude', '姿态')):
         if state.get(topic + '_sample_fresh') is False and state.get(topic + '_fresh') is not False:
             details.append(label + '采样过期')
-    if state.get('battery_fresh') is False or state.get('battery_connected') is False:
+    if state.get('battery_fresh') is True and state.get('battery_connected') is False:
+        details.append('飞控报告电池未连接')
+    elif state.get('battery_fresh') is False or state.get('battery_connected') is False:
         details.append('电池反馈未就绪')
-    if state.get('rc_axes_safe') is False or state.get('rc_sticks_moving') is True:
+    if state.get('rc_link_ready') is False:
+        details.append('油门/摇杆状态未知')
+    elif state.get('rc_link_ready') is True and (
+            state.get('rc_axes_safe') is False or state.get('rc_sticks_moving') is True):
         details.append('油门/摇杆未归位')
     reason = state.get('reason', '')
     ground_wait = reason in (
@@ -216,6 +236,11 @@ def recovery_wait_details(state):
             details.append('飞控仍解锁')
         if state.get('px4_user_takeover_reported') is True:
             details.append('飞控仍报告人工接管有效')
+    if state.get('reason') == 'RC_ARM_AUTHORIZATION_WITHDRAWN':
+        if state.get('rc_switches_fresh') is True and state.get('rc_arm_switch') == 3:
+            details.append('遥控解锁开关已回到上锁')
+        if state.get('status_fresh') is True and state.get('armed') is False:
+            details.append('飞控已报告上锁')
     return details
 
 

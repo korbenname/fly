@@ -160,12 +160,18 @@ class PlatformHistory:
             self.clear('PLATFORM_ID_INVALID')
             return False
         if key != self.identity:
-            if key in self.retired or len(self.retired) >= 32:
-                self.clear('PLATFORM_RETIRED_SOURCE')
-                return False
             changed = self.identity is not None
-            if self.identity:
-                self.retired.add(self.identity)
+            if changed:
+                previous_source, previous_reset, _ = self.identity
+                if key[0] == previous_source:
+                    if key[1] <= previous_reset:
+                        self.clear('PLATFORM_RESET_REGRESSED_OR_ORIGIN_CHANGED')
+                        return False
+                else:
+                    if key[0] in self.retired or len(self.retired) >= 32:
+                        self.clear('PLATFORM_RETIRED_SOURCE')
+                        return False
+                    self.retired.add(previous_source)
             self.identity = key
             self.watermarks.clear()
             self.clear('PLATFORM_ORIGIN_CHANGED' if changed else 'PLATFORM_START')

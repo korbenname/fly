@@ -854,8 +854,8 @@ class MissionNode(Node):
         self.last_tick_time = now
         if self.platform_input_mode == 'px4':
             pose_fresh = (self.platform_history.clock(ros, now) and
-                          self.platform_history.current(ros, now) and
-                          self.platform_pos is not None)
+                          self.platform_pos is not None and
+                          self.platform_history.current(ros, now))
         else:
             pose_fresh = (self.platform_pos is not None and self.platform_vel is not None and
                           self.platform_omega is not None and
@@ -893,7 +893,7 @@ class MissionNode(Node):
             missing.append(self.sensor_reason)
         if not self.camera_extrinsics_confirmed or not self.camera_extrinsics_id:
             missing.append('CAMERA_LEVER_ARM_UNCONFIRMED')
-        if not self.target_locked:
+        if not self.target_locked and self.target_reason != self.sensor_reason:
             missing.append(self.target_reason)
         if self.horizontal_fault_reason:
             missing.append('HORIZONTAL_FAULT:'+self.horizontal_fault_reason)
@@ -903,7 +903,10 @@ class MissionNode(Node):
         if self.platform_input_mode=='px4' and not native_current:
             missing.append(self.native_gate.reason)
         origin = self.platform_history.identity[2] if self.platform_history.identity else ''
-        if not self.waypoint_alignment_confirmed or self.waypoint_alignment_origin_id != origin:
+        if self.horizontal_navigation_mode == 'waypoint' and (
+            not self.waypoint_alignment_confirmed or not origin
+            or self.waypoint_alignment_origin_id != origin
+        ):
             missing.append('WAYPOINT_ORIGIN_UNCONFIRMED')
         self.sensor_status_pub.publish(String(data=json.dumps({
             'kind':'mission_sensors','control_authority':False,

@@ -81,6 +81,29 @@ class MissionSensorContractTests(unittest.TestCase):
         self.assertRaises(ValueError,h.aligned,100_000_000_000)
         self.assertFalse(h.accept(platform(100_030_000_000,10.03),100_030_000_000,10.03))
 
+    def test_coordinate_resets_do_not_exhaust_the_publisher_session_budget(self):
+        history = PlatformHistory()
+        for epoch in range(65):
+            ns = 100_000_000_000 + epoch * 20_000_000
+            mono = 10. + epoch * .02
+            sample = platform(ns, mono, reset_counter=epoch, origin_id=f'origin{epoch}')
+            self.assertTrue(history.accept(sample, ns, mono), history.reason)
+        self.assertFalse(history.retired)
+        self.assertRaises(ValueError, history.aligned, 100_000_000_000)
+        for reset, origin in ((63, 'origin63'), (64, 'wrong_origin')):
+            ns += 20_000_000
+            mono += .02
+            self.assertFalse(history.accept(platform(ns, mono, reset_counter=reset, origin_id=origin), ns, mono))
+            self.assertEqual(history.identity, ('bridge_session', 64, 'origin64'))
+            self.assertIsNone(history.latest)
+        ns += 20_000_000
+        mono += .02
+        self.assertTrue(history.accept(platform(ns, mono, source_id='new_bridge'), ns, mono))
+        ns += 20_000_000
+        mono += .02
+        self.assertFalse(history.accept(platform(ns, mono, reset_counter=65), ns, mono))
+        self.assertEqual(history.reason, 'PLATFORM_RETIRED_SOURCE')
+
     def test_nan_frame_nonunit_attitude_and_alignment_reject(self):
         for change in ({'position':[math.nan,0,0]},{'attitude_xyzw':[0,0,0,0]},
                        {'frame_id':'fc01_vision_ned'},{'attitude_stamp_ns':99_900_000_000}):

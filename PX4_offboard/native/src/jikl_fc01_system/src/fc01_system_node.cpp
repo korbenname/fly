@@ -141,14 +141,9 @@ public:
           throw std::invalid_argument("PX4_TAKEOFF_POSITION_OUTPUT_REMAP_FORBIDDEN");
       }
     }
-    const std::string socket = declare_parameter<std::string>("socket_path", default_socket());
-    // socket 父目录必须属于当前用户且不可被其他用户写入；避免外部替换控制入口。
-    const auto parent = std::filesystem::path(socket).parent_path();
-    std::filesystem::create_directories(parent);
-    struct stat parent_stat {};
-    if (lstat(parent.c_str(), &parent_stat) != 0 || !S_ISDIR(parent_stat.st_mode) ||
-        parent_stat.st_uid != getuid() || (parent_stat.st_mode & 0022))
-      throw std::runtime_error("socket directory must be owned and not writable by other users");
+    const std::string socket =
+        declare_parameter<std::string>("socket_path", default_socket());
+    f::check_socket_parent(socket, true);
     server_ = std::make_unique<f::UnixServer>(socket);
     // PX4 使用传感器 QoS、深度 10；队列深度只决定保留量，不替代源时间和测量时间校验。
     const auto qos = rclcpp::SensorDataQoS().keep_last(10);
@@ -794,16 +789,23 @@ public:
     const double reporting_started = steady();
     // 最终sink结束后才向mission发布本轮状态；不从缓存JSON/监督器历史READY续期。
     publish_native_flight_state();
-    // 【6. 记录事实】phase_event 保留阶段变化，state 是显示/IPC 输出；二者不授予控制权。
+    // 【6. 记录事实】IPC 以 5 Hz 更新，留出低于 0.5 秒反馈寿命的显示预算。磁盘日志仍为 2 Hz。
+    const bool log_due = now - printed_ >= .5;
+    const bool ipc_due = server_->connected() && now - last_state_published_ >= .2;
     if (config_.profile == "attitude_altitude" &&
-        (phase_before != runtime_->phase_name() || now - printed_ >= .5))
+        (phase_before != runtime_->phase_name() || log_due))
       write_phase_event(phase_before, s, attempted_attitude, now);
-    if (now - printed_ >= .5) {
-      printed_ = now;
-      auto line = state(s, now);
-      server_->publish(line);
-      std::cout << line << std::endl;
-      write_csv(s, now);
+    if (ipc_due || log_due) {
+      const auto line = state(s, now);
+      if (ipc_due) {
+        last_state_published_ = now;
+        server_->publish(line);
+      }
+      if (log_due) {
+        printed_ = now;
+        std::cout << line << std::endl;
+        write_csv(s, now);
+      }
     }
     work_.reporting = steady() - reporting_started;
     // 报告可能耗尽输入寿命；恢复前重新计算反馈年龄、地面停留秒数和整轮截止条件，
@@ -1031,6 +1033,15 @@ private:
         (envelope > host && envelope - host > f::source_clock_skew_budget_us))
       ++receive_events_;
   }
+  // 启动时只用已通过同步域检查的量测建立水位。水位建立后仍将乱序送入原锁存逻辑。
+  bool initial_source_time_valid(const f::Stamp& stamp, f::SourceSlot slot, bool sampled) const {
+    if (stamp.value || config_.profile != "attitude_altitude")
+      return true;
+    const auto& receipt = receipt_timing_[std::size_t(slot)];
+    return f::source_time_reason(receipt.envelope_stamp, receipt.sample_stamp, sampled,
+                                 receipt.host_stamp, source_timeout(slot)) ==
+           f::SourceTimeReason::Valid;
+  }
   // 连续缓存只接受严格更新的envelope；拒收仍增加事件计数，避免新鲜尾帧掩盖乱序。
   template <class T>
   void receive(const T& msg, T& destination, f::Stamp& stamp, f::SourceSlot slot,
@@ -1038,7 +1049,8 @@ private:
     // template 让相同收包规则复用于不同 PX4 消息；const T& 只读借用，T& 允许更新缓存。
     const double received = steady();
     record_receipt(slot, msg.timestamp, 0, false, received, info);
-    const bool accepted = stamp.accept(msg.timestamp, received);
+    const bool accepted = initial_source_time_valid(stamp, slot, false) &&
+                          stamp.accept(msg.timestamp, received);
     receipt_accepted_[std::size_t(slot)] = accepted;
     if (accepted) {
       destination = msg;
@@ -1088,7 +1100,8 @@ private:
           ++horizontal_revocation_;
       }
     }
-    const bool accepted = f::receive_sampled_source(msg, destination, stamp, sample, received);
+    const bool accepted = initial_source_time_valid(stamp, slot, true) &&
+                          f::receive_sampled_source(msg, destination, stamp, sample, received);
     receipt_accepted_[std::size_t(slot)] = accepted;
     if (!accepted && config_.attitude.visual.enabled && config_.attitude.px4_horizontal_enabled)
       ++horizontal_revocation_;
@@ -2773,7 +2786,7 @@ private:
   double last_timing_warning_{-1}, last_defer_report_{-1};
   f::ControlTiming timing_;
   // 报告节流、静止停留、停机期限等使用steady秒；通用参考z仍是PX4 NED米。
-  double printed_{}, rest_since_{-1}, velocity_reference_z_{}, stop_since_{},
+  double printed_{}, last_state_published_{}, rest_since_{-1}, velocity_reference_z_{}, stop_since_{},
       last_shutdown_warning_{};
   bool velocity_reference_set_{}, stopping_{}, heading_changed_{};
   std::uint8_t heading_reset_{};

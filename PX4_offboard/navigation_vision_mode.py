@@ -146,6 +146,43 @@ def site_parameters(site, *, camera, mission):
     return validate_site(site,camera=camera,mission=mission)
 
 
+def observation_parameters(device, *, camera, mission):
+    """使用明确的 V4L2 设备采集，标定和任务控制沿用未确认配置。"""
+    if (not isinstance(device, str) or not re.fullmatch(
+            r'/dev/(?:video[0-9]+|v4l/(?:by-id|by-path)/[A-Za-z0-9_.:+-]+)', device)
+            or Path(device).name in ('.', '..')):
+        raise ValueError('观察模式需要明确的 V4L2 设备路径，建议 /dev/v4l/by-id/')
+    camera, mission = pending_parameters(camera=camera, mission=mission)
+    camera['device_path'] = device
+    return camera, mission
+
+
+def record_observation(entry, device):
+    """为尚未启动的候选安装目录写入观察配置，保留已继承的原生运行参数。"""
+    entry = Path(entry).resolve()
+    dep = entry/'deployment'
+    with deployment_lock(entry):
+        _, params = load_parameters(dep/'runtime.yaml', 'fc01_system')
+        mode = selected_mode(params)
+        if mode in VISION_MODES:
+            raise ValueError('观察配置需要原生视觉运动关闭，保留已继承的视觉控制配置')
+        _, camera = load_parameters(entry/'target/src/fc01_vision/config/vision.yaml', '/**')
+        _, mission = load_parameters(entry/'target/src/fc01_mission/config/mission.yaml', 'fc01_mission')
+        camera, mission = observation_parameters(device, camera=camera, mission=mission)
+        site = dict(schema_version=1, calibration_state='pending', device_path=device)
+        record = dict(schema_version=1, mode='observe', native_mode=mode, calibration_state='pending')
+        files = {
+            'camera': ('vision_camera.yaml', yaml.safe_dump({'/**': {'ros__parameters': camera}})),
+            'mission': ('vision_mission.yaml', yaml.safe_dump({'fc01_mission': {'ros__parameters': mission}})),
+            'site': ('vision_site.json', json.dumps(site, ensure_ascii=False) + '\n'),
+        }
+        for key, (name, data) in files.items():
+            atomic_text(dep/name, data)
+            record[key+'_sha256'] = sha(dep/name)
+        atomic_json(dep/MODE_FILE, record)
+        configured_mode(entry, params)
+
+
 def validate_site(site, *, camera, mission, takeoff_centered=False):
     """输入是现场证据索引及完整ROS参数；返回副本，不补造任何测量或confirmed。"""
     if not isinstance(site, dict) or site.get('schema_version') != 1:
@@ -280,12 +317,21 @@ def configured_mode(entry, params):
     """服务只消费完整、哈希一致的显式地面配置；默认false不需要视觉硬件。"""
     entry=Path(entry).resolve();path=entry/'deployment'/MODE_FILE
     mode = selected_mode(params)
+    value = json.loads(path.read_text()) if path.exists() else None
+    observe = isinstance(value, dict) and value.get('mode') == 'observe'
     if mode not in VISION_MODES:
-        return dict(mode=mode, enabled=False)
-    if params.get('rc_target_height')!=1.5 or params.get('rc_navigation_mode_slot')!=1:
+        if not observe:
+            return dict(mode=mode, enabled=False)
+        if value.get('native_mode') != mode:
+            raise ValueError('观察记录的原生模式与当前参数不一致')
+    elif observe:
+        raise ValueError('观察模式禁止开启原生视觉运动')
+    elif params.get('rc_target_height')!=1.5 or params.get('rc_navigation_mode_slot')!=1:
         raise ValueError('首测track要求1.5m和导航槽位1；不自动修改RC映射')
-    value=json.loads(path.read_text())
-    if value.get('schema_version')!=1 or value.get('mode')!=mode:
+    if value is None:
+        raise FileNotFoundError(path)
+    if (not isinstance(value, dict) or value.get('schema_version')!=1
+            or value.get('mode') != ('observe' if observe else mode)):
         raise ValueError('缺少与原生模式一致的视觉配置记录：'+mode)
     for key,name in (('camera','vision_camera.yaml'),('mission','vision_mission.yaml'),('site','vision_site.json')):
         p=entry/'deployment'/name
@@ -294,7 +340,13 @@ def configured_mode(entry, params):
     site=json.loads(Path(value['site_path']).read_text())
     _,camera=load_parameters(entry/'target/src/fc01_vision/config/vision.yaml','/**')
     _,mission=load_parameters(entry/'target/src/fc01_mission/config/mission.yaml','fc01_mission')
-    if mode == 'position-track':
+    if observe:
+        if (not isinstance(site, dict) or set(site) != {'schema_version', 'calibration_state', 'device_path'}
+                or site['schema_version'] != 1 or site['calibration_state'] != 'pending'):
+            raise ValueError('观察记录只接受已选设备，标定保持待确认')
+        camera, mission = observation_parameters(site['device_path'], camera=camera, mission=mission)
+        value['device_path'] = site['device_path']
+    elif mode == 'position-track':
         camera, mission = position_track_parameters(site, camera=camera, mission=mission, params=params)
     else:
         camera, mission = site_parameters(site, camera=camera, mission=mission)
@@ -439,6 +491,9 @@ def migrate(entry, source_entry):
     _,old_params=load_parameters(source_entry/'deployment/runtime.yaml','fc01_system')
     current=configured_mode(source_entry,old_params)
     mode = selected_mode(new_params)
+    if current['mode'] == 'observe' and current['native_mode'] == mode:
+        record_observation(entry, current['device_path'])
+        return dict(mode='observe',entry=str(entry),source_entry=str(source_entry),activated=False)
     if not current.get('enabled') or current['mode'] != mode:
         raise ValueError('只能迁移与目标原生模式一致且已启用的视觉配置')
     with deployment_lock(entry):
@@ -465,17 +520,25 @@ def migrate(entry, source_entry):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode',choices=(*MODES,'migrate'))
+    parser.add_argument('mode',choices=(*MODES,'migrate','prepare-observation'))
     parser.add_argument('--entry',type=Path,default=Path(__file__).resolve().parent)
     parser.add_argument('--site',type=Path)
     parser.add_argument('--pending-calibration',action='store_true',
                         help='只启动视觉软件诊断；缺现场标定时保持任务控制关闭')
     parser.add_argument('--source-entry',type=Path)
+    parser.add_argument('--camera-device')
     parser.add_argument('--maintenance',action='store_true',
                         help='确认已落地、拆桨、飞控断电，并停止控制服务')
     args=parser.parse_args(argv)
     try:
-        if args.mode=='migrate':
+        if args.mode == 'prepare-observation':
+            if args.camera_device is None or args.site is not None or args.pending_calibration or args.source_entry:
+                raise ValueError('安装候选观察配置只接受 --camera-device')
+            record_observation(args.entry, args.camera_device)
+            result = dict(mode='observe', entry=str(args.entry), mission_control_enabled=False)
+        elif args.camera_device is not None:
+            raise ValueError('--camera-device 仅用于准备安装候选的观察配置')
+        elif args.mode=='migrate':
             if args.pending_calibration or args.site is not None:
                 raise ValueError('migrate只使用已校验的来源版本记录')
             if args.source_entry is None:raise ValueError('migrate需要--source-entry')

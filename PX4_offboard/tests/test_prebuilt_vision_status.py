@@ -148,6 +148,21 @@ class PrebuiltVisionStatusTests(unittest.TestCase):
                     with self.assertRaises(installer.InstallError):
                         installer.verify_vision_software(b,entry,info,config,manifest)
                 path.write_text(json.dumps(value))
+                mode_file = entry/'deployment/vision_mode.json'
+                mode_file.write_text(json.dumps(dict(mode='observe')))
+                config['fc01_system']['ros__parameters']['visual_navigation_enabled'] = False
+                passive = dict(value, mode='observe', mission_control_enabled=False)
+                path.write_text(json.dumps(passive))
+                with self.assertRaisesRegex(installer.InstallError, '启动入口'):
+                    installer.verify_vision_software(b,entry,info,config,manifest)
+                rows[30]['argv'].append('control_enabled:=false')
+                installer.verify_vision_software(b,entry,info,config,manifest)
+                path.write_text(json.dumps(dict(passive, mission_control_enabled=True)))
+                with self.assertRaises(installer.InstallError):
+                    installer.verify_vision_software(b,entry,info,config,manifest)
+                mode_file.unlink()
+                config['fc01_system']['ros__parameters']['visual_navigation_enabled'] = True
+                path.write_text(json.dumps(value))
                 (proc/'32/cmdline').unlink()
                 with self.assertRaisesRegex(installer.InstallError,'唯一track辅助软件节点'):
                     installer.verify_vision_software(b,entry,info,config,manifest)

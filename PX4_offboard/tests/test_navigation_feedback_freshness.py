@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import navigation
 import navigation_service
@@ -84,7 +85,7 @@ def ready_state():
 # 逐项破坏年龄、原生拒绝位和传输身份，证明任一坏证据都不能显示解锁许可。
 class FeedbackFreshnessTests(unittest.TestCase):
     # 把当前状态包装成 supervisor 行，并用固定 now 消除测试机墙钟速度影响。
-    def view(self, state, elapsed=0.0, **changes):
+    def view(self, state, elapsed=0.0, *, monotonic=None, **changes):
         row = dict(
             status='READY_WAIT_ARM',
             reason='ready',
@@ -100,7 +101,7 @@ class FeedbackFreshnessTests(unittest.TestCase):
         row.update(changes)
         return navigation.render_status(
             row, dict(ActiveState='active', MainPID='10', boot_id='freshness-test-boot'),
-            now=1000.0 + elapsed
+            now=1000.0 + elapsed, monotonic=monotonic
         )
 
     # 正例须显示当前反馈与人工 RC 提示，且不能带过期标签。
@@ -138,6 +139,74 @@ class FeedbackFreshnessTests(unittest.TestCase):
         self.assert_current(self.view(state, 0.2, state_age_seconds=0.1))
         self.assert_history(self.view(state, 0.4, state_age_seconds=0.1))
         self.assert_history(self.view(state, 0.0, state_age_seconds=0.5))
+
+    def test_native_generation_time_includes_delivery_delay(self):
+        state = dict(ready_state(), diagnostic_monotonic_s=10.0)
+        self.assert_current(self.view(state, monotonic=10.25))
+        self.assert_history(self.view(state, monotonic=10.5))
+        self.assert_history(self.view(state, monotonic=9.9))
+        for invalid in (None, False, 0, float('nan')):
+            with self.subTest(stamp=invalid):
+                self.assert_history(self.view(dict(state, diagnostic_monotonic_s=invalid),
+                                              monotonic=10.25))
+
+    def test_display_identifies_feedback_that_expired_after_native_snapshot(self):
+        state = ready_state()
+        state['source_timing']['attitude']['sample_age_s'] = 0.10
+        view = self.view(state, 0.42)
+        self.assert_history(view)
+        self.assertIn('监视器收到的反馈快照已过期；最近原生状态 READY_WAIT_ARM', view)
+        self.assertIn('姿态原始采样到显示时过期（0.520/0.500 秒）', view)
+
+        state['source_timing']['attitude']['source_reason'] = 'SAMPLE_EXPIRED'
+        view = self.view(state)
+        self.assert_history(view)
+        self.assertIn('原因：飞机反馈已过期或无效', view)
+        self.assertIn('姿态原生拒绝', view)
+
+    def test_failed_systemd_query_does_not_report_stopped_or_echo_partial_state(self):
+        result = subprocess.CompletedProcess([], 1, 'ActiveState=active\n', 'Failed to connect to bus\n')
+        with patch.object(navigation.subprocess, 'run', return_value=result):
+            info = navigation.service_info()
+        view = navigation.render_status({}, info)
+        self.assertIn('[STALE]', view)
+        self.assertIn('暂时无法查询控制服务：Failed to connect to bus', view)
+        self.assertNotIn('[STOPPED]', view)
+
+    def test_rc_authorization_withdrawal_explains_only_observed_inputs(self):
+        state = ready_state()
+        state.update(phase='SAFETY', reason='RC_ARM_AUTHORIZATION_WITHDRAWN', armed=True,
+                     rc_switches_fresh=True)
+        view = self.view(state, status='FAULT')
+        self.assertIn('遥控解锁开关已回到上锁', view)
+        self.assertIn('飞控仍解锁', view)
+        self.assertNotIn('已准备：CH5 手动解锁', view)
+
+        state.update(armed=False, rc_switches_fresh=False)
+        view = self.view(state, status='FAULT')
+        self.assertIn('飞控已报告上锁', view)
+        self.assertNotIn('遥控解锁开关已回到上锁', view)
+
+    def test_display_reports_native_source_rejection_and_handover_reason(self):
+        state = ready_state()
+        state.update(phase='SAFETY', reason='OPERATOR_TAKEOVER_LATCHED',
+                     takeover_reason='PX4_LEFT_OFFBOARD', nav_state=2)
+        state['source_timing']['local']['source_reason'] = 'SAMPLE_EXPIRED'
+        view = self.view(state, status='FAULT')
+        self.assertIn('接管原因：PX4_LEFT_OFFBOARD', view)
+        self.assertIn('位置/垂直速度原生拒绝（源=SAMPLE_EXPIRED，接收=VALID）', view)
+        self.assertIn('模式 Position', view)
+
+    def test_waiting_distinguishes_missing_rc_from_unsafe_axes(self):
+        state = ready_state()
+        state.update(phase='IDLE', rc_link_ready=False, rc_axes_safe=False,
+                     battery_connected=False)
+        view = self.view(state, status='WAITING')
+        self.assertIn('油门/摇杆状态未知', view)
+        self.assertNotIn('油门/摇杆未归位', view)
+        self.assertIn('飞控报告电池未连接', view)
+        state['rc_link_ready'] = True
+        self.assertIn('油门/摇杆未归位', self.view(state, status='WAITING'))
 
     # 缺时间、非法数字或原生已判无效时，显示层不得自行恢复有效。
     def test_missing_invalid_or_native_rejected_timing_cannot_prompt_manual_arming(self):
@@ -248,6 +317,58 @@ class FeedbackFreshnessTests(unittest.TestCase):
         self.assertNotIn('已准备：CH5 手动解锁', view)
 
 
+class MonitorRefreshTests(unittest.TestCase):
+    def test_slow_service_query_does_not_freeze_frames_or_keep_expired_ready(self):
+        blocked = threading.Event()
+        release = threading.Event()
+        frames = []
+        queries = 0
+        info = dict(ActiveState='active', MainPID='10', boot_id='freshness-test-boot')
+
+        def service_info():
+            nonlocal queries
+            queries += 1
+            if queries == 2:
+                blocked.set()
+                release.wait(5)
+                raise subprocess.TimeoutExpired('systemctl', 4)
+            return info
+
+        def snapshot(_home):
+            now = time.monotonic()
+            return dict(status='READY_WAIT_ARM', reason='ready', supervisor_pid=10,
+                        controller_pid=22, state_controller_pid=22,
+                        boot_id=info['boot_id'], updated_unix=time.time(),
+                        state=dict(ready_state(), diagnostic_monotonic_s=now),
+                        state_age_seconds=0.0, feedback_current=True)
+
+        def capture(view, *, flush):
+            frames.append((blocked.is_set() and not release.is_set(), view))
+            if '服务身份快照已过期' in view:
+                release.set()
+            if (queries >= 3 and '[READY_WAIT_ARM]' in view) or len(frames) >= 41:
+                raise BrokenPipeError('test viewer closed')
+
+        try:
+            with (
+                patch.object(navigation, 'service_info', side_effect=service_info),
+                patch.object(navigation, 'snapshot', side_effect=snapshot),
+                patch.object(navigation.sys.stdout, 'isatty', return_value=True),
+                patch('builtins.print', side_effect=capture),
+            ):
+                navigation.monitor(None)
+        finally:
+            release.set()
+        while_blocked = [view for during_call, view in frames if during_call]
+        self.assertTrue(any('[READY_WAIT_ARM]' in view for _, view in frames))
+        self.assertGreaterEqual(len(while_blocked), 3)
+        expired = next(view for view in while_blocked if '服务身份快照已过期' in view)
+        self.assertIn('[STALE]', expired)
+        self.assertNotIn('已准备：CH5 手动解锁', expired)
+        self.assertTrue(any('timed out' in view for _, view in frames))
+        self.assertIn('[READY_WAIT_ARM]', frames[-1][1])
+
+
 PEER = '''import json,signal,socket,sys,time,select
 sock=socket.socket(fileno=int(sys.argv[1]));scenario=sys.argv[2]
 state=json.loads(sys.argv[3]);stopping=False
@@ -261,7 +382,7 @@ while not stopping:
  now=time.monotonic()-start
  if scenario=='disconnect' and now>=.3 and not closed:
   sock.close();closed=True
- if not closed and (last<0 or now-last>=.05):
+ if not closed and (last<0 or now-last>=.2):
   paused=(scenario=='short_pause' and .1<now<.3) or (scenario=='long_pause' and .1<now<1.3) or (scenario=='silent' and now>.1)
   if not paused:
    state['local_fresh']=not(scenario=='source_stale' and now>=.3)
@@ -334,7 +455,7 @@ class LiveMonitorFreshnessTests(unittest.TestCase):
                 self.assertTrue(any('已准备：CH5 手动解锁' in view for _, view in rows))
                 if scenario in ('normal', 'short_pause'):
                     live = [view for row, view in rows if row['status'] == 'READY_WAIT_ARM']
-                    self.assertGreaterEqual(len(live), 2)
+                    self.assertGreaterEqual(len(live), 5)
                     self.assertTrue(all('[READY_WAIT_ARM]' in view for view in live))
                 elif scenario in ('long_pause', 'silent'):
                     old = [

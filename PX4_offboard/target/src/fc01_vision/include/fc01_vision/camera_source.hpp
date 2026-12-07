@@ -31,7 +31,8 @@ public:
 
   // Blocks until a frame newer than the previous delivered one arrives.
   // Returns false on timeout or when the source has stopped.
-  bool waitNext(cv::Mat& frame, int64_t& stamp_ns, uint64_t& seq, int timeout_ms = 1000);
+  bool waitNext(cv::Mat& frame, int64_t& stamp_ns, uint64_t& seq, int timeout_ms = 1000,
+                std::uint32_t* generation = nullptr);
 
   // Non-blocking copy of the latest frame.
   bool lastFrame(cv::Mat& frame, int64_t& stamp_ns, uint64_t& seq) const;
@@ -39,18 +40,18 @@ public:
   bool running() const;
   int actualWidth() const;
   int actualHeight() const;
-  std::uint32_t resetCounter() const;
   double lastReadSeconds() const;
-  bool connected() const;
+  bool connected(std::uint32_t generation) const;
 
 private:
   void threadLoop();
-  bool openCapture(cv::VideoCapture& cap);
+  bool openCapture(cv::VideoCapture& cap, const std::string& device);
   void log(const std::string& message) const;
 
   CameraConfig config_;
   LogFn log_;
 
+  std::mutex lifecycle_mutex_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   cv::Mat latest_;

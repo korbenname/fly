@@ -6,11 +6,54 @@ import tempfile
 import unittest
 
 from build_arm64_bundle import (ROOT, TARGET_INSTALL_FILES, copy_install, sha,
-                                source_names, target_source_names,
+                                source_names, stage_delivery, target_source_names,
                                 validate_evidence, write_installer)
 
 
 class BundleEvidenceTest(unittest.TestCase):
+    def test_delivery_preserves_existing_files_and_dangling_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            prior = output / 'DELIVERY.json'
+            prior.write_text('previous release')
+            link = output / 'installer.sh'
+            link.symlink_to(output / 'missing')
+            for filename in (prior.name, link.name):
+                with self.assertRaisesRegex(FileExistsError, 'new --output'):
+                    with stage_delivery(output, ('archive.tar.gz', filename)):
+                        self.fail('colliding delivery must not be staged')
+            self.assertEqual(prior.read_text(), 'previous release')
+            self.assertTrue(link.is_symlink())
+            self.assertFalse((output / 'archive.tar.gz').exists())
+
+    def test_delivery_publishes_only_after_successful_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            filenames = ('archive.tar.gz', 'DELIVERY.json')
+            with self.assertRaisesRegex(ValueError, 'readback failed'):
+                with stage_delivery(output, filenames) as stage:
+                    (stage / filenames[0]).write_text('unverified')
+                    raise ValueError('readback failed')
+            self.assertEqual(list(output.iterdir()), [])
+            with stage_delivery(output, filenames) as stage:
+                for filename in filenames:
+                    (stage / filename).write_text(filename)
+                self.assertFalse((output / filenames[0]).exists())
+            self.assertEqual({path.name: path.read_text() for path in output.iterdir()},
+                             {filename: filename for filename in filenames})
+
+    def test_delivery_rolls_back_if_another_writer_creates_a_destination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            filenames = ('archive.tar.gz', 'DELIVERY.json')
+            with self.assertRaises(FileExistsError):
+                with stage_delivery(output, filenames) as stage:
+                    for filename in filenames:
+                        (stage / filename).write_text('new release')
+                    (output / filenames[1]).write_text('other release')
+            self.assertFalse((output / filenames[0]).exists())
+            self.assertEqual((output / filenames[1]).read_text(), 'other release')
+
     def fixture(self, root):
         paths = ['native/src/jikl_fc01_system/CMakeLists.txt',
                  'native/src/jikl_fc01_system/src/fc01_system_node.cpp',

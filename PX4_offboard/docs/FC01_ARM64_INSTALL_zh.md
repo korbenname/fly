@@ -15,6 +15,13 @@ bash ./install_fc01.sh ./FC01_OrangePi_20261118_position_vision_step3_arm64.tar.
 
 安装器继承当前运行配置，在旧进程退出后用同一服务启动新版。看到 `FC01_PREBUILT_INSTALL_OK` 即完成软件切换。保存本次输出的 `FC01_ROLLBACK_COMMAND`。飞控、USB 相机、遥控器或 DDS 离线时，运行状态可显示等待。安装会保留原有模式，选择下列模式需单独操作。
 
+需要在地面读取真实图像和任务状态时，首次安装可加
+`--observe-camera /dev/v4l/by-id/实际设备名`。先用 `ls -l /dev/v4l/by-id/` 核实设备。
+同一服务将启动相机、PX4 状态桥、mission 和只读诊断。相机按 640×480、30 fps
+采集，状态显示 `observe` 和 `pending`。mission 控制保持关闭，继承的原生模式不变。
+相机日后接入时会由原进程重新打开。安装程序完成后，在香橙派上执行
+`sudo systemctl enable fc01-navigation.service` 即可加入开机启动。
+
 ## 2. 选择基础定点或主相机导航
 
 在相同维护状态下执行其中一项。两种模式都使用 PX4 的位置控制器和融合反馈。MTF‑02P 继续直连 PX4，USB 主相机可从地面观察。模式工具保留现有 1.5 m 目标与 RC 导航槽位 1，配置成功打印 `FC01_VISION_MODE_CONFIG_OK`。

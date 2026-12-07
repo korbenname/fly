@@ -544,7 +544,7 @@ def monitor(channel, node, stopped, observe, health=lambda: None, *, diagnostics
     state, state_at, failure = {}, -math.inf, None
     diagnostics = {} if diagnostics is None else diagnostics
     stop = NodeStop(node)
-    last_emit, previous = -math.inf, None
+    last_emit, last_emitted_state_at, previous = -math.inf, -math.inf, None
 
     # 每条带 phase 的回复/状态更新接收时间；已收的有效末尾状态先保留，再暴露锁存的 IPC 错误。
     def receive():
@@ -614,9 +614,9 @@ def monitor(channel, node, stopped, observe, health=lambda: None, *, diagnostics
             else '已连接；后台动作门关闭' if fresh else '等待飞控新鲜状态和本地位置'
         )
         key = (status, reason, state.get('phase'), state.get('reason'))
-        if key != previous or now - last_emit >= 1:
+        if key != previous or state_at != last_emitted_state_at or now - last_emit >= 1:
             observe(row(status, reason, fresh))
-            previous, last_emit = key, now
+            previous, last_emit, last_emitted_state_at = key, now, state_at
     if channel is not None:
         try:
             receive()

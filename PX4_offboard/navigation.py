@@ -13,6 +13,7 @@ from pathlib import Path
 import pwd
 import subprocess
 import sys
+import threading
 import time
 
 # 用户会直接用 python3 navigation.py status/monitor，绕过启动脚本里的环境设置。
@@ -22,6 +23,7 @@ sys.dont_write_bytecode = True
 
 from navigation_status import (
     aircraft_feedback_current,
+    aircraft_feedback_issues,
     controller_state_current,
     manual_rc_guidance_allowed,
     manual_rc_readiness_reason,
@@ -46,6 +48,8 @@ def service_info():
         text=True,
         timeout=4,
     )
+    if result.returncode:
+        return {'query_error': result.stderr.strip() or f'systemctl 退出码 {result.returncode}'}
     info = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     try:
         info['boot_id'] = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -76,7 +80,10 @@ def snapshot(home):
 def _snapshot_display_status(row, info, now):
     """只读比较服务身份与快照墙钟年龄，返回(status, reason)；不推断飞机状态、不修改输入。先身份后年龄的拒绝优先级保持原样。"""
     active = info.get('ActiveState')
-    if active not in ('active', 'activating', 'deactivating'):
+    if info.get('query_error'):
+        status = 'STALE'
+        reason = '暂时无法查询控制服务：' + info['query_error']
+    elif active not in ('active', 'activating', 'deactivating'):
         status = 'STOPPED'
         reason = '控制服务未运行；历史状态不代表当前飞机状态'
     elif str(row.get('supervisor_pid')) != info.get('MainPID') or (
@@ -98,8 +105,15 @@ def _snapshot_display_status(row, info, now):
     return status, reason
 
 
-def _display_feedback_age(row, now):
-    """返回显示时的反馈年龄(秒)或None；输入now为墙钟秒。只累加快照存放时间，不给历史反馈续鲜、不修改row。"""
+def _display_feedback_age(row, now, monotonic):
+    """按原生生成时刻计算年龄，计入 IPC 排队、异步写入和读盘延迟。"""
+    state = row.get('state')
+    if isinstance(state, dict) and 'diagnostic_monotonic_s' in state:
+        stamp = state['diagnostic_monotonic_s']
+        if type(stamp) in (int, float) and math.isfinite(stamp) and 0 < stamp <= monotonic:
+            return monotonic - stamp
+        return None
+    # 兼容未携带原生单调时间的旧版快照。
     age = row.get('state_age_seconds')
     if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
         age = None
@@ -111,7 +125,7 @@ def _display_feedback_age(row, now):
 
 def _feedback_display_lines(state, status, reason, locked_fault, current, age):
     """按已判定的新鲜度生成首段显示行；高度单位m、推断权限不在此授予。仅返回新列表，当前/历史标签与故障顺序保持不变。"""
-    mode = {15: 'Stabilized', 14: 'Offboard', 1: 'Altitude'}.get(
+    mode = {15: 'Stabilized', 14: 'Offboard', 2: 'Position', 1: 'Altitude'}.get(
         state.get('nav_state'), str(state.get('nav_state', '未知（未收到 nav_state）'))
     )
     armed = state.get('armed')
@@ -127,6 +141,8 @@ def _feedback_display_lines(state, status, reason, locked_fault, current, age):
     if state.get('phase') == 'SAFETY':
         label = '故障锁存（当前控制器）' if locked_fault else '最近故障锁存（历史）'
         lines.append(f"{label}：{state.get('reason','未知')}")
+        if state.get('takeover_reason'):
+            lines.append('接管原因：' + str(state['takeover_reason']))
         if locked_fault and not current:
             lines.append('飞控反馈：已过期或无效；当前飞机状态未知，不据此解锁或进入导航。')
     # 只有全部反馈当前有效才显示“实际模式”；其它一律标注历史/未知并禁止据提示解锁。
@@ -242,36 +258,40 @@ def _append_control_lines(lines, state, status, current, native_current, age):
 
 
 # 先确认服务与快照身份，再计算IPC/原生/飞机反馈各自新鲜度；历史与当前显示严格区分。
-def render_status(row, info, now=None):
-    # 输入row是监督器快照，info是服务身份，now为可注入的墙钟秒；返回完整文本，不修改输入。
+def render_status(row, info, now=None, *, monotonic=None):
+    # now 与 monotonic 是可注入的本机时间；返回完整文本，不修改输入。
     # 三层证据依次判断：同次服务快照 → 本次原生控制器 → 每个飞控话题，前一层有效不替代后一层。
     now = time.time() if now is None else now
+    monotonic = time.monotonic() if monotonic is None else monotonic
     state = row.get('state') if isinstance(row.get('state'), dict) else {}
     status, reason = _snapshot_display_status(row, info, now)
     # 快照中的age必须加上生成到显示所过时间，不能让反复读同一文件延长飞控消息寿命。
-    age = _display_feedback_age(row, now)
+    age = _display_feedback_age(row, now, monotonic)
     native_current = status not in (
         'STARTING',
         'STALE',
         'STOPPED',
         'STOPPING',
-    ) and snapshot_provenance_current(row, info) and controller_state_current(row, age=age)
+    ) and age is not None and snapshot_provenance_current(row, info) and controller_state_current(row, age=age)
     locked_fault = native_current and state.get('phase') == 'SAFETY'
-    current = (
+    native_feedback_current = (
         native_current
         and row.get('feedback_current') is True
         and age is not None
         and age <= 3
         and state.get('status_fresh') is True
         and state.get('local_fresh') is True
-        and aircraft_feedback_current(state, age)
     )
+    current = native_feedback_current and aircraft_feedback_current(state, age)
     # 当前控制器故障锁存即使飞机反馈过期也保留FAULT；但不能由此推断当前已上锁或已接地。
     if locked_fault:
         status = 'FAULT'
         reason = state.get('reason') or reason
     elif not current and status not in ('STARTING', 'STALE', 'STOPPED', 'STOPPING', 'WAITING'):
-        reason = f'飞机反馈已过期或无效；最近状态 {status}；{reason}'
+        if native_feedback_current and aircraft_feedback_current(state, 0):
+            reason = f'监视器收到的反馈快照已过期；最近原生状态 {status}；{reason}'
+        else:
+            reason = f'飞机反馈已过期或无效；最近状态 {status}；{reason}'
         status = 'STALE'
     # 当前消息也可能带有监督器稍早保存的准备标签。必须用同份原生状态核对
     # 阶段、地面零点和实际零推力提交；显示层既不重建8s窗口，也不授予控制权。
@@ -289,17 +309,25 @@ def render_status(row, info, now=None):
         status = 'DIAGNOSTIC'
         reason = diagnostic
     lines = _feedback_display_lines(state, status, reason, locked_fault, current, age)
+    if native_current:
+        lines.append(f"控制器 PID={row['controller_pid']}；原生快照 {age:.2f} 秒前")
+    if native_current and not current:
+        issues = aircraft_feedback_issues(state, age)
+        if issues:
+            lines.append('飞控反馈明细：' + '；'.join(issues))
     _append_control_lines(lines, state, status, current, native_current, age)
     # 原生真实到高授权与任务锁定独立显示。历史快照不能继续显示当前导航许可。
-    grant = (str(state['navigation_allowed']).lower()
-             if current and type(state.get('navigation_allowed')) is bool else '未知（历史或缺反馈）')
+    grant = '未知（历史或缺反馈）'
+    if current:
+        allowed = state.get('navigation_allowed')
+        grant = str(allowed).lower() if type(allowed) is bool else '未知（原生未报告）'
     if state.get('px4_takeoff_position_hold') is True:
         source = (state.get('visual_reason') or 'PX4 水平任务'
                   if state.get('position_mission_motion') is True else 'PX4 定点')
     else:
         source = state.get('visual_reason') or '原生定高/暂无水平指令'
     lines.append(f'原生到高授权：{grant}；水平指令源：{source if current else "未知（历史）"}')
-    lines.extend(vision_display_lines(row.get('_vision_runtime'), info, now=now, monotonic=time.monotonic()))
+    lines.extend(vision_display_lines(row.get('_vision_runtime'), info, now=now, monotonic=monotonic))
     if row.get('retry_in_seconds') is not None:
         lines.append(f"重试：{row['retry_in_seconds']} 秒后")
     error = row.get('ipc_error')
@@ -328,19 +356,35 @@ def render_status(row, info, now=None):
 
 # 周期读取状态并刷新终端；Ctrl+C/输出断开只退出查看器，不影响后台控制托管。
 def monitor(home):
-    # 每秒刷新文本，服务身份最多缓存3秒；stdout消失只结束这个查看循环。
+    # 终端跟随原生 IPC 的 5 Hz 状态，管道输出仍保持每秒一次。
     # 不持有后台控制器/Agent所有权，因此finally中也没有停止服务或释放飞控的操作。
-    info = {}
-    next_info = 0
+    closing = threading.Event()
+    latest = (None, {'query_error': '正在查询控制服务'})
+
+    def refresh_service_info():
+        nonlocal latest
+        while not closing.is_set():
+            started = time.monotonic()
+            try:
+                info = service_info()
+            except (OSError, subprocess.SubprocessError) as exc:
+                info = {'query_error': str(exc)}
+            latest = (started, info)
+            closing.wait(2)
+
+    terminal = sys.stdout.isatty()
+    threading.Thread(target=refresh_service_info, name='fc01-view-service-info', daemon=True).start()
     try:
         while True:
-            if time.monotonic() >= next_info:
-                info = service_info()
-                next_info = time.monotonic() + 3
-            if sys.stdout.isatty():
-                print('\033[2J\033[H', end='')
-            print(render_status(snapshot(home), info), flush=True)
-            time.sleep(1)
+            row = snapshot(home)
+            checked_at, info = latest
+            now = time.monotonic()
+            # 慢查询期间继续刷新，并按原有三秒预算淘汰旧服务身份。
+            if checked_at is not None and now - checked_at >= 3 and not info.get('query_error'):
+                info = {'query_error': '服务身份快照已过期，等待 systemctl 查询'}
+            view = render_status(row, info, monotonic=now)
+            print('\033[H' + view + '\033[J' if terminal else view, flush=True)
+            time.sleep(0.2 if terminal else 1)
     except KeyboardInterrupt:
         try:
             print('\n已退出状态查看；后台控制服务保持运行。')
@@ -348,6 +392,8 @@ def monitor(home):
             pass
     except (OSError, ValueError):
         return  # 状态窗口输出消失不转换成停止服务请求。
+    finally:
+        closing.set()
 
 
 # 延迟导入有界报告收集器；报告只读服务/磁盘证据，不重新启动控制。

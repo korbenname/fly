@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
 import io
@@ -53,6 +54,30 @@ def sha(path):
 
 def git(*args):
     return subprocess.check_output(['git', '-C', str(ROOT), *args])
+
+
+@contextmanager
+def stage_delivery(output, filenames):
+    """Prepare a complete delivery before publishing, without replacing any existing path."""
+    output = output.resolve()
+    for name in filenames:
+        target = output / name
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f'delivery already exists: {target}; use a new --output directory')
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.fc01-delivery-', dir=output) as temporary:
+        stage = Path(temporary)
+        yield stage
+        published = []
+        try:
+            for name in filenames:
+                target = output / name
+                os.link(stage / name, target)
+                published.append(target)
+        except OSError:
+            for target in reversed(published):
+                target.unlink()
+            raise
 
 
 def target_source_names(root):
@@ -179,22 +204,23 @@ def reuse_archive(args):
     """严格读回既有ARM64发行，只交付新安装器，不更动既有tar及其源码身份。"""
     commit = git('rev-parse', 'HEAD').decode().strip()
     archive = args.reuse_archive.resolve()
-    archive_sha = sha(archive)
-    with tempfile.TemporaryDirectory(prefix='fc01-reuse-readback-') as temporary:
-        _, manifest = extract_checked(archive, archive_sha, Path(temporary))
-    args.output.mkdir(parents=True, exist_ok=True)
     if not re.fullmatch(r'[A-Za-z0-9_.-]+\.sh', args.installer_name):
         raise ValueError('invalid installer filename')
     output = args.output / args.installer_name
-    source = git('show', commit + ':navigation_prebuilt_install.py').decode()
-    write_installer(source, archive_sha, output)
-    result = dict(archive=str(archive), archive_sha256=archive_sha, archive_bytes=archive.stat().st_size,
-                  archive_source_commit=manifest['source_commit'],
-                  control_candidate_commit=manifest['control_candidate_commit'],
-                  version=manifest['version'], installer=str(output), installer_sha256=sha(output),
-                  installer_source_commit=commit, installer_source_sha256=hashlib.sha256(source.encode()).hexdigest(),
-                  payload_files=len(manifest['payload_sha256'])+1, reused_archive_unchanged=True)
-    (args.output / 'DELIVERY.json').write_text(json.dumps(result, indent=2) + '\n')
+    with stage_delivery(args.output, (output.name, output.name + '.sha256', 'DELIVERY.json')) as delivery:
+        archive_sha = sha(archive)
+        with tempfile.TemporaryDirectory(prefix='fc01-reuse-readback-') as temporary:
+            _, manifest = extract_checked(archive, archive_sha, Path(temporary))
+        source = git('show', commit + ':navigation_prebuilt_install.py').decode()
+        installer = delivery / output.name
+        write_installer(source, archive_sha, installer)
+        result = dict(archive=str(archive), archive_sha256=archive_sha, archive_bytes=archive.stat().st_size,
+                      archive_source_commit=manifest['source_commit'],
+                      control_candidate_commit=manifest['control_candidate_commit'],
+                      version=manifest['version'], installer=str(output), installer_sha256=sha(installer),
+                      installer_source_commit=commit, installer_source_sha256=hashlib.sha256(source.encode()).hexdigest(),
+                      payload_files=len(manifest['payload_sha256'])+1, reused_archive_unchanged=True)
+        (delivery / 'DELIVERY.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -203,14 +229,18 @@ def build(args):
         raise ValueError('invalid release version')
     commit = git('rev-parse', 'HEAD').decode().strip()
     candidate = git('rev-parse', args.control_candidate + '^{commit}').decode().strip()
+    top = 'FC01_OrangePi_' + args.version + '_arm64'
+    archive_name = top + '.tar.gz'
+    filenames = (archive_name, archive_name + '.sha256', 'install_fc01.sh',
+                 'install_fc01.sh.sha256', 'DELIVERY.json')
     # 只归档提交的字节；用户其他未跟踪文件和历史证据不进入运行载荷。
-    with tempfile.TemporaryDirectory(prefix='fc01-arm64-release-') as temporary:
+    with stage_delivery(args.output, filenames) as delivery, \
+            tempfile.TemporaryDirectory(prefix='fc01-arm64-release-') as temporary:
         stage = Path(temporary)
         source = stage / 'source'
         source.mkdir()
         with tarfile.open(fileobj=io.BytesIO(git('archive', commit))) as archive:
             archive.extractall(source)
-        top = 'FC01_OrangePi_' + args.version + '_arm64'
         entry = stage / top
         entry.mkdir()
         selected = source_names(source)
@@ -240,8 +270,7 @@ def build(args):
                         payload_sha256={p.relative_to(entry).as_posix(): sha(p)
                                         for p in sorted(entry.rglob('*')) if p.is_file()})
         (entry / 'ARM64_RELEASE.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
-        args.output.mkdir(parents=True, exist_ok=True)
-        output = args.output / (top + '.tar.gz')
+        output = delivery / archive_name
         # 稳定元数据，避免打包用户名/临时目录和时间影响交付身份。
         with output.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0, filename='') as compressed:
             with tarfile.open(fileobj=compressed, mode='w') as archive:
@@ -259,15 +288,15 @@ def build(args):
             if readback != manifest:
                 raise ValueError('archive manifest readback differs')
         installer_source = (source / 'navigation_prebuilt_install.py').read_text()
-        install_script = args.output / 'install_fc01.sh'
+        install_script = delivery / 'install_fc01.sh'
         write_installer(installer_source, archive_sha, install_script)
         Path(str(output) + '.sha256').write_text(archive_sha + '  ' + output.name + '\n')
-        result = dict(archive=str(output), bytes=output.stat().st_size, sha256=archive_sha,
-                      installer=str(install_script), installer_sha256=sha(install_script),
+        result = dict(archive=str(args.output / output.name), bytes=output.stat().st_size, sha256=archive_sha,
+                      installer=str(args.output / install_script.name), installer_sha256=sha(install_script),
                       source_commit=commit, control_candidate_commit=candidate,
                       files=len(manifest['payload_sha256']) + 1)
-        (args.output / 'DELIVERY.json').write_text(json.dumps(result, indent=2) + '\n')
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        (delivery / 'DELIVERY.json').write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 def main():
@@ -278,7 +307,8 @@ def main():
     parser.add_argument('--reuse-archive', type=Path)
     parser.add_argument('--installer-name', default='install_fc01.sh')
     parser.add_argument('--control-candidate', default='adc55d0b7c67e80bf9d77b1082208c898f95b756')
-    parser.add_argument('--output', type=Path, default=ROOT / 'dist/arm64')
+    parser.add_argument('--output', type=Path, default=ROOT / 'dist/arm64',
+                        help='use a different directory for each delivery; existing files are never replaced')
     args = parser.parse_args()
     if args.reuse_archive:
         if args.install_tree or args.build_evidence or args.version:

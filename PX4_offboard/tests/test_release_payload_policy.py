@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 
@@ -227,6 +228,29 @@ class ReleasePayloadPolicyTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertFalse((home / 'isolated-extraction').exists())
                 self.assertFalse(list(home.glob('.isolated-extraction.unpack-*')))
+
+    def test_generated_manifest_describes_captured_payload_if_source_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self.fixture(directory)
+            name = 'native/src/jikl_fc01_system/src/fc01_system_node.cpp'
+            original = (source / name).read_bytes()
+            release_bytes = bundle._release_bytes
+
+            def write_source_after_capture(root, files):
+                (root / name).write_bytes(b'source saved while packing\n')
+                return release_bytes(root, files)
+
+            with mock.patch.object(bundle, '_release_bytes', side_effect=write_source_after_capture):
+                output = bundle.build(Path(directory) / 'release.sh', source)
+
+            encoded = output.read_bytes().split(b'__FC01_PAYLOAD_BASE64__\n', 1)[1]
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as archive:
+                manifest = json.loads(archive.read(bundle.MANIFEST))
+                self.assertEqual(archive.read(name), original)
+                hashes = {path: hashlib.sha256(archive.read(path)).hexdigest()
+                          for path in archive.namelist() if path != bundle.MANIFEST}
+            self.assertEqual(manifest['payload_sha256'], hashes)
+            self.assertEqual(manifest['source_sha256'], hashes)
 
     def test_manifest_cannot_omit_current_native_source_hash(self):
         """payload 摘要正确也不能省掉原生源码身份，过期清单不会自动刷新为成功。"""

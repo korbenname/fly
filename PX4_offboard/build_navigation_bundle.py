@@ -271,11 +271,13 @@ def names(root):
     return result
 
 
-# 摘要实际磁盘字节，记录验证时Git基线与dirty；清单自身排除以避免自引用。
-def make_manifest(root):
+# 摘要载荷字节，记录验证时Git基线与dirty；清单自身排除以避免自引用。
+def make_manifest(root, *, files=None):
     """Describe actual payload bytes; callers may add verification metadata."""
     root = Path(root)
-    hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names(root)}
+    if files is None:
+        files = {name: (root / name).read_bytes() for name in names(root)}
+    hashes = {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
 
     # Git不可用时保留None，不伪造提交身份；不会执行push/checkout或修改仓库。
     def git(*args):
@@ -326,7 +328,7 @@ def _release_bytes(root, files):
         if any(name not in hashes or hashes[name] != value for name, value in sources.items()):
             raise ValueError('FC01_RELEASE.json source_sha256 differs from the current source tree')
         return data
-    return (json.dumps(make_manifest(root), indent=2, sort_keys=True) + '\n').encode()
+    return (json.dumps(make_manifest(root, files=files), indent=2, sort_keys=True) + '\n').encode()
 
 
 # 目录名只能是单层安全标识；固定ZIP时间与权限、嵌入摘要，再输出整包sidecar，不激活任何服务。

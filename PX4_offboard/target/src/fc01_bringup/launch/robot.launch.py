@@ -43,6 +43,10 @@ def generate_launch_description():
         executable='fc01_vision_node',
         name='fc01_vision',
         output='screen',
+        # OpenCV's V4L2 backend defaults to a 10 s select() timeout. Scope the
+        # shorter wait to this process and retain an explicit environment override.
+        additional_env={'OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT': os.environ.get(
+            'OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT', '1')},
         condition=IfCondition(LaunchConfiguration('start_camera')),
         parameters=[
             LaunchConfiguration('vision_config'),

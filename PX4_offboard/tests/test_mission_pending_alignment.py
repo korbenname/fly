@@ -18,7 +18,7 @@ def implementation():
     path = ROOT / 'target/src/fc01_mission/fc01_mission/mission_node.py'
     tree = ast.parse(path.read_text())
     cls = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == 'MissionNode')
-    selected = ('_on_state', '_consume_pending', '_ingest', '_clear_target')
+    selected = ('_on_state', '_consume_pending', '_ingest', '_clear_target', '_tick')
     module = ast.Module(
         body=[
             ast.ClassDef(
@@ -101,6 +101,21 @@ def frame(ns, seq, valid=True):
 
 
 class PendingAlignmentTests(unittest.TestCase):
+    def test_control_tick_preserves_missing_angular_velocity_reason_after_bridge_rejection(self):
+        node = fixture()
+        node.platform_pos = None
+        node.last_tick_time = 10.0
+        node._publish_command = lambda _command, _now, *, valid: self.assertFalse(valid)
+        node._publish_navigation = lambda _now, *, force_invalid: self.assertTrue(force_invalid)
+        node._publish_sensor_status = lambda _now: None
+        message = platform(ready=False, valid_fields=7,
+                           reason='ANGULAR_VELOCITY:PUBLISHER_COUNT_OR_ID_INVALID')
+        self.assertFalse(node.platform_history.accept(message, node.now_ns, 10.0))
+        with patch('time.monotonic', side_effect=node.now_mono):
+            node._tick()
+        self.assertEqual(node.sensor_reason, 'PLATFORM_ANGULAR_VELOCITY:PUBLISHER_COUNT_OR_ID_INVALID')
+        self.assertFalse(node.target_locked)
+
     def test_camera_120hz_cannot_starve_platform_50hz_bracketing(self):
         n = fixture()
         # 每个平台样本到达前先有新相机帧，复现异步DDS正常到达顺序。

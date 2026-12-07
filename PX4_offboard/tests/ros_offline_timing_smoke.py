@@ -35,6 +35,7 @@ def main():
     parser.add_argument('--report', type=Path)
     parser.add_argument('--feedback-hz', type=float, default=20.0)
     parser.add_argument('--observe-seconds', type=float, default=0.0)
+    parser.add_argument('--startup-clock-replay', action='store_true')
     args = parser.parse_args()
     if not (20.0 <= args.feedback_hz <= 50.0) or not (0.0 <= args.observe_seconds <= 180.0):
         parser.error('feedback rate must be 20..50 Hz; observation 0..180 seconds')
@@ -100,6 +101,8 @@ def main():
     sequence = 0
     recv_buffer = b''
     publish_feedback = True
+    startup_clock_started = None
+    regressed_local_stamp = None
     last_publish = -1.0
     next_ping = next_status = 0.0
     sources = {}
@@ -198,6 +201,19 @@ def main():
             ('manual_control_setpoint', manual),
             ('manual_control_switches', switches),
         ):
+            if startup_clock_started is not None and topic in (
+                'vehicle_local_position', 'vehicle_attitude', 'battery_status'
+            ):
+                # Boot reproduction: the first sample is from before wall-clock sync.
+                # The next group goes backwards in that retired domain.
+                elapsed = time.monotonic() - startup_clock_started
+                offset = 70_351_498_091 + int(elapsed * 2_000_000)
+                value.timestamp -= offset
+                if hasattr(value, 'timestamp_sample'):
+                    value.timestamp_sample -= offset
+            elif topic == 'vehicle_local_position' and regressed_local_stamp is not None:
+                value.timestamp = regressed_local_stamp
+                value.timestamp_sample = regressed_local_stamp - 2000
             sources[topic].publish(value)
 
     # 通过临时IPC发送带递增序号的诊断操作，保留命令应答关联。
@@ -307,6 +323,22 @@ def main():
                 stderr=subprocess.STDOUT,
                 env=os.environ.copy(),
             )
+            retired_startup = None
+            if args.startup_clock_replay:
+                affected = ('local', 'attitude', 'battery')
+                startup_clock_started = time.monotonic()
+                until(
+                    lambda: bool(records) and all(
+                        records[-1]['source_timing'][name]['callbacks_total'] >= 2
+                        for name in affected),
+                    5.0, 'boot feedback from retired clock domain',
+                )
+                retired_startup = {name: records[-1]['source_timing'][name] for name in affected}
+                for name, snapshot in retired_startup.items():
+                    if (snapshot['accepted_total'] or snapshot['stamp_regressed']
+                            or snapshot.get('sample_regressed')):
+                        raise RuntimeError('retired boot stamp established a watermark: ' + name)
+                startup_clock_started = None
             until(lambda: bool(records) and healthy(records[-1]), 8.0, 'fresh real ROS callbacks')
             feedback_observation = None
             # 可选持续窗口检查RMW到回调年龄增长、停顿计数和快源多次消费，不能只检查最新一行。
@@ -319,6 +351,9 @@ def main():
                     'sustained feedback observation',
                 )
                 observed = records[begin_index:]
+                ipc_stamps = [row['diagnostic_monotonic_s'] for row in observed
+                              if row['kind'] == 'state']
+                ipc_gaps = [b - a for a, b in zip(ipc_stamps, ipc_stamps[1:])]
                 window = max(1, len(observed) // 4)
                 ages = {
                     name: [row['source_timing'][name]['rmw_to_callback_s'] for row in observed]
@@ -329,6 +364,8 @@ def main():
                     requested_feedback_hz=args.feedback_hz,
                     maximum_cycle_s=max(row['max_cycle_period_s'] for row in observed),
                     stall_count=max(row['cycle_stall_count'] for row in observed),
+                    ipc_state_count=len(ipc_stamps),
+                    ipc_state_max_interval_s=max(ipc_gaps, default=None),
                     sources={},
                 )
                 for name, values in ages.items():
@@ -395,6 +432,27 @@ def main():
             )
             if counts_after_exit != (len(received_targets), len(received_modes)):
                 raise RuntimeError('new outputs continued after confirmed stale SAFETY')
+            post_watermark = None
+            if args.startup_clock_replay:
+                # 已建立水位后仍须锁存回退，即使立刻收到新的合格外壳。
+                local_before = records[-1]['source_timing']['local']
+                regressed_local_stamp = local_before['envelope_us'] - 1
+                publish_feedback = True
+                until(
+                    lambda: records[-1]['source_timing']['local']['stamp_regressed'],
+                    2.0, 'source regression after a valid watermark',
+                )
+                regressed_local_stamp = None
+                until(
+                    lambda: records[-1]['source_timing']['local']['last_callback_envelope_us']
+                    > local_before['envelope_us'],
+                    2.0, 'fresh envelope after source regression',
+                )
+                post_watermark = records[-1]['source_timing']['local']
+                if (not post_watermark['stamp_regressed']
+                        or post_watermark['accepted_total'] != local_before['accepted_total']
+                        or records[-1]['local_fresh']):
+                    raise RuntimeError('a fresh envelope cleared the source regression latch')
             prestream = next(
                 x
                 for x in reversed(records)
@@ -443,6 +501,8 @@ def main():
                 native_exit_code=process.returncode,
                 loss_to_safety_s=stale_observed_at - stopped_at,
                 feedback_observation=feedback_observation,
+                retired_startup_feedback=retired_startup,
+                post_watermark_source_regression=post_watermark,
                 fresh=fresh,
                 zero_prestream=prestream,
                 stale=stale,

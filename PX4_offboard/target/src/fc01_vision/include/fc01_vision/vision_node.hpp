@@ -42,8 +42,8 @@ private:
   CameraIntrinsics intrinsics_;
   AdapterConfig adapter_config_;
   FrameGuard frame_guard_;
-  std::uint32_t camera_reset_{0};
-  std::string frame_reason_{"NO_FRAME"};
+  std::uint32_t frame_generation_{0};
+  std::string worker_error_;
   std::string frame_id_{"body_frd"};
   std::string state_topic_{"/fc01/vision/target_observation"};
   int detect_every_n_{1};

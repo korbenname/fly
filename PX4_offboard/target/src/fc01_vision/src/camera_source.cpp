@@ -1,5 +1,6 @@
 #include "fc01_vision/camera_source.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <sstream>
@@ -33,9 +34,16 @@ void CameraSource::log(const std::string& message) const {
 }
 
 bool CameraSource::start() {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (running_)
+      return true;
+  }
+  if (thread_.joinable())
+    thread_.join();
+
   std::lock_guard<std::mutex> lock(mutex_);
-  if (running_)
-    return true;
   running_ = true;
   try {
     thread_ = std::thread(&CameraSource::threadLoop, this);
@@ -47,6 +55,7 @@ bool CameraSource::start() {
 }
 
 void CameraSource::stop() {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     running_ = false;
@@ -72,31 +81,22 @@ int CameraSource::actualHeight() const {
   return actual_height_;
 }
 
-std::uint32_t CameraSource::resetCounter() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return reset_counter_;
-}
 double CameraSource::lastReadSeconds() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return last_read_seconds_;
 }
-bool CameraSource::connected() const {
+bool CameraSource::connected(std::uint32_t generation) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return connected_;
+  return connected_ && generation == reset_counter_;
 }
 
-bool CameraSource::openCapture(cv::VideoCapture& cap) {
-  cap.release();
+bool CameraSource::openCapture(cv::VideoCapture& cap, const std::string& device) {
   if (config_.device_path.empty())
     cap.open(config_.device_index, cv::CAP_V4L2);
   else
-    cap.open(config_.device_path, cv::CAP_V4L2);
-  if (!cap.isOpened()) {
-    std::ostringstream oss;
-    oss << "cannot open /dev/video" << config_.device_index;
-    log(oss.str());
+    cap.open(device, cv::CAP_V4L2);
+  if (!cap.isOpened())
     return false;
-  }
 
   if (config_.use_mjpg) {
     cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
@@ -116,8 +116,7 @@ bool CameraSource::openCapture(cv::VideoCapture& cap) {
   }
 
   std::ostringstream oss;
-  oss << "opened /dev/video" << config_.device_index << " " << w << "x" << h << " @" << fps
-      << " fps";
+  oss << "opened " << device << " " << w << "x" << h << " @" << fps << " fps";
   if (w != config_.width || h != config_.height) {
     oss << " (requested " << config_.width << "x" << config_.height << "; check camera intrinsics)";
   }
@@ -126,63 +125,77 @@ bool CameraSource::openCapture(cv::VideoCapture& cap) {
 }
 
 void CameraSource::threadLoop() {
+  using namespace std::chrono_literals;
   cv::VideoCapture cap;
+  const std::string device = config_.device_path.empty()
+                                 ? "/dev/video" + std::to_string(config_.device_index)
+                                 : config_.device_path;
+  constexpr auto initial_retry_delay = 200ms;
+  constexpr auto max_retry_delay = 2s;
+  auto retry_delay = initial_retry_delay;
   bool opened = false;
 
   try {
-    while (true) {
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_) {
-          break;
-        }
-      }
-
-      if (!opened) {
-        opened = openCapture(cap);
-        {
+    while (running()) {
+      cv::Mat frame;
+      std::string failure;
+      int64_t stamp_ns = 0;
+      double read_seconds = 0;
+      try {
+        if (!opened && (opened = openCapture(cap, device))) {
           std::lock_guard<std::mutex> lock(mutex_);
-          connected_ = opened;
-          if (opened) {
-            ++reset_counter_;
-            have_frame_ = false;
-          }
+          ++reset_counter_;
         }
         if (!opened) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(500));
-          continue;
+          failure = "camera device unavailable";
+        } else {
+          const auto read_started = std::chrono::steady_clock::now();
+          if (!cap.read(frame) || frame.empty()) {
+            failure = "frame read failed";
+          } else {
+            stamp_ns = nowNs();
+            read_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - read_started)
+                    .count();
+            if (config_.flip_horizontal)
+              cv::flip(frame, frame, 1);
+          }
         }
+      } catch (const cv::Exception& error) {
+        failure = std::string("OpenCV capture error: ") + error.what();
       }
 
-      cv::Mat frame;
-      const auto read_started = std::chrono::steady_clock::now();
-      if (!cap.read(frame) || frame.empty()) {
+      if (!failure.empty()) {
         {
           std::lock_guard<std::mutex> lock(mutex_);
           connected_ = false;
           have_frame_ = false;
+          latest_.release();
+          actual_width_ = actual_height_ = 0;
+          last_read_seconds_ = 0;
         }
-        log("frame read failed, reopening device");
+        if (retry_delay == initial_retry_delay || retry_delay == max_retry_delay)
+          log("camera " + device + ": " + failure + "; reopening");
         cap.release();
         opened = false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait_for(lock, retry_delay, [this] { return !running_; });
+        retry_delay = std::min(retry_delay * 2, std::chrono::milliseconds(max_retry_delay));
         continue;
       }
 
-      if (config_.flip_horizontal) {
-        cv::flip(frame, frame, 1);
-      }
-
-      const int64_t stamp_ns = nowNs();
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        last_read_seconds_ =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - read_started).count();
+        if (!running_)
+          break;
+        connected_ = true;
+        last_read_seconds_ = read_seconds;
         latest_ = frame;
         latest_stamp_ns_ = stamp_ns;
         have_frame_ = true;
         ++seq_;
       }
+      retry_delay = initial_retry_delay;
       cv_.notify_all();
     }
 
@@ -193,26 +206,33 @@ void CameraSource::threadLoop() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     connected_ = false;
+    have_frame_ = false;
+    latest_.release();
+    actual_width_ = actual_height_ = 0;
+    last_read_seconds_ = 0;
     running_ = false;
   }
   cv_.notify_all();
 }
 
-bool CameraSource::waitNext(cv::Mat& frame, int64_t& stamp_ns, uint64_t& seq, int timeout_ms) {
+bool CameraSource::waitNext(cv::Mat& frame, int64_t& stamp_ns, uint64_t& seq, int timeout_ms,
+                            std::uint32_t* generation) {
   std::unique_lock<std::mutex> lock(mutex_);
   const bool got = cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this] {
-    return !running_ || seq_ != delivered_seq_;
+    return !running_ || (have_frame_ && seq_ != delivered_seq_);
   });
   if (!got) {
     return false;
   }
-  if (seq_ == delivered_seq_) {
-    return false; // stopped without a new frame
+  if (!running_) {
+    return false;
   }
 
   frame = latest_.clone();
   stamp_ns = latest_stamp_ns_;
   seq = seq_;
+  if (generation != nullptr)
+    *generation = reset_counter_;
   delivered_seq_ = seq_;
   return true;
 }

@@ -261,7 +261,9 @@ public:
         yaw_target_ = vision::detail::wrap(
             yaw_target_ + std::clamp(vision::detail::wrap(in.navigation.yaw - yaw_target_),
                                      -c_.max_yaw_rate * dt, c_.max_yaw_rate * dt));
-      moved_ = moved_ || !position || out.mode == vision::Mode::Cruise;
+      if (!position && out.mode == vision::Mode::Hold)
+        point_hold_used_ = true;
+      moved_ = moved_ || out.mode == vision::Mode::Cruise || (!position && in.navigation.yaw_valid);
       transition_since_ = -1;
     } else {
       // 首次取得可靠输入前只锁当前XY、保持原生定高；不会因无相机自行降落。
@@ -467,7 +469,7 @@ private:
     return last_;
   }
   vision::Result reject(const std::string& reason) {
-    return moved_ || tracking_seen_ ? land(reason) : wait(reason);
+    return moved_ || point_hold_used_ ? land(reason) : wait(reason);
   }
   vision::Result land(const std::string& reason) {
     failed_ = true;
@@ -487,7 +489,8 @@ private:
   std::optional<PositionIntent> position_intent_;
   double yaw_target_{}, last_now_{}, transition_since_{-1};
   std::uint64_t position_authorized_stamp_{}, position_navigation_floor_{}, position_velocity_floor_{};
-  bool accepted_{}, moved_{}, tracking_seen_{}, failed_{}, stopped_{}, nav_seen_{}, vel_seen_{};
+  bool accepted_{}, moved_{}, point_hold_used_{}, tracking_seen_{}, failed_{}, stopped_{}, nav_seen_{},
+      vel_seen_{};
   vision::Mode mode_{vision::Mode::Disabled};
 };
 } // namespace fc01::horizontal

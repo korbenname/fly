@@ -97,11 +97,10 @@ fc01_system:
     aa_feedback_rate_tolerance_mps: 0.20
     # 垂直位置与差分速率监测持续窗口，单位 s，需新样本累积。
     aa_feedback_dwell_seconds: 0.50
-    # Airframe dynamics remain deliberately UNSET; R5 candidate values are archived.
     # 归一化悬停推力 0～1；-1 表示未标定，不能把未知量当作飞行默认值。
-    aa_hover_thrust: 0.50 # Offline candidate; NOT flight-calibrated
+    aa_hover_thrust: 0.60 # 本机悬停基准，依据操作者实飞反馈
     # 离地前允许叠加到悬停候选上的有限推力储备，归一化量，不放宽总推力上限。
-    aa_takeoff_reserve_thrust: 0.04 # OFFLINE candidate only: max pre-liftoff thrust 0.54, NOT flight-approved
+    aa_takeoff_reserve_thrust: 0.04 # 离地前推力储备仍需实机验证
     # 归一化推力下限；最终 FRD z 推力为负号向上。-1 表示未标定。
     aa_thrust_min: 0.12 # UNKNOWN: actual airframe calibration required
     # 归一化推力上限；只限制控制输出，不证明动力足以承载当前飞机。
@@ -119,7 +118,7 @@ fc01_system:
     # 相对锚点向上的最大高度，单位 m，是包络上限而非目标平台。
     aa_max_height: 5.0
     # 目标上升速度上限，单位 m/s，控制器内部向上为正。
-    aa_max_climb: 0.3
+    aa_max_climb: 0.25 # 0.60 悬停基准的本地仿真候选
     # 目标下降速度绝对值上限，单位 m/s，不能与 NED vz 符号混淆。
     aa_max_descent: 0.2
     # 原起飞推力/参考的斜坡时长，单位 s，沿用原控制时序。
