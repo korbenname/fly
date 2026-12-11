@@ -9,6 +9,8 @@ find_package(rclcpp REQUIRED)
 
 find_package(px4_msgs REQUIRED)
 
+find_package(jikl_fc01_system REQUIRED)
+
 
 
 
@@ -45,7 +47,7 @@ install(TARGETS fc01_reader
 
 
 add_executable(offboard_heartbeat src/offboard_heartbeat.cpp)
-ament_target_dependencies(offboard_heartbeat rclcpp px4_msgs)
+ament_target_dependencies(offboard_heartbeat rclcpp px4_msgs jikl_fc01_system)
 install(TARGETS offboard_heartbeat DESTINATION lib/${PROJECT_NAME})
 
 

@@ -16,6 +16,7 @@
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <cstdint>
 #include <px4_msgs/msg/vehicle_status.hpp>
+#include <jikl_fc01_system/msg/vision_state.hpp>
 
 
 /*
@@ -144,12 +145,35 @@ int main(int argc, char *argv[])
         std::uint64_t ref_timestamp;    // 本地坐标原点时间戳（变化说明坐标系重锚定）
         std::chrono::steady_clock::time_point received_at;  // 5. 香橙派收到这帧数据时的单调秒表时间
 
+        float heading;                        // NED 航向（rad，正北为 0，顺时针为正）
+        bool heading_good_for_control;        // PX4 判定该航向是否可用于控制
+        std::uint8_t heading_reset_counter;   // 航向估计重置计数
+
     };
     std::optional<LocalPositionSample> latest_local_position;  // 6. 建一个“可能为空”的盒子，刚启动时默认为空（没有有效位置）
 
      std::optional<LocalPositionSample> hold_target;  
      int reset_count = 0; 
      const char* last_reset = "none";
+
+     struct VisionSample {
+    bool tracking;
+    bool position_bit;
+    bool position_finite;
+    bool frame_ok;
+    bool valid;
+
+    double x;
+    double y;
+    double z;
+
+    std::uint64_t sequence;
+    std::int32_t stamp_sec;
+    std::uint32_t stamp_nanosec;
+    std::uint32_t reset_counter;
+    std::chrono::steady_clock::time_point received_at;
+};
+std::optional<VisionSample> latest_vision;
     
 
 //     std::optional<LocalPositionSample> hold_target;
@@ -177,6 +201,8 @@ int main(int argc, char *argv[])
 
                                      return;  // 15. 结束本次回调
                 }
+
+        
                 latest_local_position = LocalPositionSample{  // 16. 两盏绿灯全亮时，把最新坐标和当前收包时刻打包塞进盒子
                     msg->x,
                     msg->y,
@@ -184,15 +210,72 @@ int main(int argc, char *argv[])
                     msg->xy_reset_counter,
                     msg->z_reset_counter,
                     msg->ref_timestamp,
-                    std::chrono::steady_clock::now()
+                    std::chrono::steady_clock::now(),
+                    msg->heading,
+                    msg->heading_good_for_control,
+                    msg->heading_reset_counter
                 };
             });
+
+
+    auto vision_subscription =
+    node->create_subscription<jikl_fc01_system::msg::VisionState>(
+        "/fc01/vision/state",
+        rclcpp::SensorDataQoS(),
+        [&latest_vision](
+            jikl_fc01_system::msg::VisionState::ConstSharedPtr msg) {
+            const bool tracking = msg->tracking;
+            const bool position_bit =
+                (msg->valid_fields &
+                 jikl_fc01_system::msg::VisionState::POSITION) != 0;
+            const bool position_finite =
+                std::isfinite(msg->position[0]) &&
+                std::isfinite(msg->position[1]) &&
+                std::isfinite(msg->position[2]);
+            const bool frame_ok =
+                msg->frame_id == "body_frd" &&
+                msg->body_frame_id == "body_frd";
+            const bool valid =
+                tracking && position_bit && position_finite && frame_ok;
+
+            const bool new_frame =
+                !latest_vision.has_value() ||
+                msg->sequence != latest_vision->sequence ||
+                msg->stamp.sec != latest_vision->stamp_sec ||
+                msg->stamp.nanosec != latest_vision->stamp_nanosec ||
+                msg->reset_counter != latest_vision->reset_counter;
+            if (!new_frame) {
+                return;
+            }
+
+            latest_vision = VisionSample{
+                tracking,
+                position_bit,
+                position_finite,
+                frame_ok,
+                valid,
+                msg->position[0],
+                msg->position[1],
+                msg->position[2],
+                msg->sequence,
+                msg->stamp.sec,
+                msg->stamp.nanosec,
+                msg->reset_counter,
+                std::chrono::steady_clock::now()
+            };
+        });
+            
+
+
 
 
             constexpr float unset = std::numeric_limits<float>::quiet_NaN();  // 3. 编译期常量 NaN，用来明确告诉 PX4“这个字段我留空不管”
 
             enum class MissionState { ReadyWaitArm, Takeoff, Hover };
             MissionState mission_state = MissionState::ReadyWaitArm;
+            bool takeoff_completed = false;
+            constexpr bool enable_vision_control = false;
+            constexpr float standoff_m = 1.5f;
             float takeoff_goal_z = unset;
             constexpr float takeoff_height_m = 1.5f;     // 起飞高度 1.5 米
             constexpr float climb_step_m = 0.08f;        // 每 100ms 抬升 0.08 米（名义 0.5 m/s）
@@ -207,6 +290,12 @@ int main(int argc, char *argv[])
                std::chrono::steady_clock::now() -                // 6. 条件二：用现在的单调秒表时间
                        latest_local_position->received_at <      // 7. 减去这帧数据的收包时刻
                    std::chrono::seconds(1);                      // 8. 耗时严格小于 1 秒才算“新鲜”，否则返回 false（过期）
+    };
+
+            const auto vision_is_fresh = [&latest_vision]() {
+    return latest_vision.has_value() &&
+           std::chrono::steady_clock::now() - latest_vision->received_at <
+               std::chrono::milliseconds(450);
     };
 
             struct VehicleStatusSample {  // 装飞控模式和解锁状态的快照
@@ -256,7 +345,7 @@ int main(int argc, char *argv[])
         std::chrono::milliseconds(100),                          // 16. 触发周期 100 毫秒，即固定 10Hz 发送频率
     [node, heartbeat_publisher, setpoint_publisher, position_is_fresh,
       status_is_fresh, &latest_local_position, &latest_status, &hold_target,
-      &reset_count, &last_reset, &mission_state, &takeoff_start_z,
+      &reset_count, &last_reset, &mission_state,&takeoff_completed, &takeoff_start_z,
       &takeoff_goal_z, &climbed_m, takeoff_height_m, climb_step_m,
       arrival_tolerance_m, max_z_lead_m, unset]() {
             if (!position_is_fresh()) {                          // 19. 发包前先做保质期安检：如果没位置，或超过 1 秒没收到新位置
@@ -294,6 +383,9 @@ const auto& current = *latest_local_position;
              px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
 
          // 只有真正上锁时，才把任务彻底复位回 ready_wait_arm
+                        if (!armed) {
+                    takeoff_completed = false;
+                                     }
          if (!armed && mission_state != MissionState::ReadyWaitArm) {
              hold_target.reset();
              takeoff_start_z = unset;
@@ -306,6 +398,7 @@ const auto& current = *latest_local_position;
          if (!in_offboard) {
              hold_target.reset();
              // 空中已解锁状态下人工切出 Offboard，下次再切回只原地悬停，防二次起飞
+             takeoff_completed = false;//上面那个注释很重要！！！！！！！！！！！！！！！
              if (armed && mission_state == MissionState::Takeoff) {
                  mission_state = MissionState::Hover;
              }
@@ -368,6 +461,7 @@ const auto& current = *latest_local_position;
 
                  if (hold_target->z <= takeoff_goal_z + 0.001f &&
                      std::fabs(current.z - takeoff_goal_z) <= arrival_tolerance_m) {
+                    takeoff_completed = true;
                      mission_state = MissionState::Hover;
                  }
              }
@@ -398,8 +492,10 @@ const auto& current = *latest_local_position;
 
         auto log_timer = node->create_wall_timer(                    // 41. 创建状态播报定时器
         std::chrono::seconds(1),                                 // 42. 每隔 1 秒打印一次，避免 10Hz 刷屏看不清
-        [node, position_is_fresh, status_is_fresh, &latest_local_position,  // 43. 捕获节点指针、保鲜检查工具、以及三个共享状态的引用
-         &latest_status, &hold_target, &reset_count,&last_reset, &mission_state,unset]() {                               // 44. 顺手按值捕获 NaN 常量 unset
+        [node, position_is_fresh, status_is_fresh, vision_is_fresh,
+        &latest_local_position, &latest_status, &hold_target, &reset_count,
+        &last_reset, &mission_state, &takeoff_completed, &latest_vision,
+        enable_vision_control, standoff_m, unset]() {
         /*  const LocalPositionSample unavailable{unset, unset, unset, {}};  // 45. 造一个全填 NaN 的“替身空样本”，用于没数据时占位打印 nan
             const auto& current =                                // 46. 用常引用绑定要打印的当前位置（不额外拷贝整个结构体）
                 position_is_fresh() ? *latest_local_position : unavailable;  // 47. 数据新鲜就拆盒取最新坐标，过期/为空就借用替身打印 nan
@@ -426,7 +522,7 @@ const auto& current = *latest_local_position;
              pos_fresh && status_fresh && hold_target.has_value() &&
              nav == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
 
-         const LocalPositionSample unavailable{unset, unset, unset, 0, 0, 0, {}};
+         const LocalPositionSample unavailable{unset, unset, unset, 0, 0, 0, {}, unset, false, 0};
          const auto& current = pos_fresh ? *latest_local_position : unavailable;
          LocalPositionSample target = unavailable;
          if (locked) {
@@ -441,18 +537,61 @@ const auto& current = *latest_local_position;
       } else if (mission_state == MissionState::Hover) {
           state_name = "hover";
       }
-
-      RCLCPP_INFO(
-          node->get_logger(),
-          "nav=%d arm=%d state=%s current=(%.3f, %.3f, %.3f) m locked=%s "
-          "target=(%.3f, %.3f, %.3f) m resets=%d last_reset=%s",
-          nav, arm, state_name, current.x, current.y, current.z,
-          locked ? "true" : "false",
-          target.x, target.y, target.z, reset_count, last_reset);
-        });
+///////////////////////////////////////////////大胆改上/////////////////////////////////////////////////////
+            const bool vision_fresh = vision_is_fresh();
+            const bool vision_valid =
+                vision_fresh && latest_vision.has_value() && latest_vision->valid;
+                const bool heading_valid = 
+                pos_fresh && 
+                std::isfinite(current.heading);
 
 
+            const double frd_x = latest_vision ? latest_vision->x : unset;
+            const double frd_y = latest_vision ? latest_vision->y : unset;
+            const double frd_z = latest_vision ? latest_vision->z : unset;
 
+            double d_n = unset;
+            double d_e = unset;
+            double d_d = unset;
+            if (vision_valid && heading_valid) {
+                const double dx = frd_x - standoff_m;
+                const double dy = frd_y;
+                const double dz = frd_z;
+                const double c = std::cos(static_cast<double>(current.heading));
+                const double s = std::sin(static_cast<double>(current.heading));
+                d_n = c * dx - s * dy;
+                d_e = s * dx + c * dy;
+                d_d = dz;
+            }
+
+            double vision_age_s = -1.0;
+            if (latest_vision) {
+                vision_age_s = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() -
+                                latest_vision->received_at)
+                                .count();
+            }
+
+            RCLCPP_INFO(
+                node->get_logger(),
+                "nav=%d arm=%d state=%s tk_ok=%s current=(%.3f, %.3f, %.3f) m "
+                "locked=%s target=(%.3f, %.3f, %.3f) m resets=%d last_reset=%s",
+                nav, arm, state_name, takeoff_completed ? "true" : "false",
+                current.x, current.y, current.z, locked ? "true" : "false",
+                target.x, target.y, target.z, reset_count, last_reset);
+
+            RCLCPP_INFO(
+                node->get_logger(),
+                "[vision] valid=%s age=%.3fs hdg=%+.3f hdg_ok=%s hdg_rst=%u "
+                "frd=(%+.3f, %+.3f, %+.3f) d_local=(%+.3f, %+.3f, %+.3f) mode=%s",
+                vision_valid ? "true" : "false", vision_age_s, current.heading,
+                current.heading_good_for_control ? "true" : "false",
+                static_cast<unsigned>(current.heading_reset_counter),
+                frd_x, frd_y, frd_z, d_n, d_e, d_d,
+                enable_vision_control ? "ctrl" : "obs");
+});
+//////////////////////////////////////////大胆改下/////////////////////////////////////////////////////
+        
 
 
 

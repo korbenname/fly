@@ -10,8 +10,10 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>px4_msgs</depend>
+    <depend>jikl_fc01_system</depend>
   
 
+   
   <export>
     <build_type>ament_cmake</build_type>
   </export>
