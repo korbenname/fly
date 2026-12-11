@@ -3,14 +3,14 @@
 #include <optional>
 #include <cmath>
 #include <limits>
+#include <algorithm>
+
+
+
+
+
+
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
-
-
-
-
-
-
-
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
@@ -139,34 +139,68 @@ int main(int argc, char *argv[])
         float x;  // 2. 北向坐标（米）
         float y;  // 3. 东向坐标（米）
         float z;  // 4. 地向坐标（米，向下为正）
+        std::uint8_t xy_reset_counter;  // 水平定位重置计数（变化说明 EKF2 水平原点跳变）
+        std::uint8_t z_reset_counter;   // 高度定位重置计数（变化说明 EKF2 高度参考跳变）
+        std::uint64_t ref_timestamp;    // 本地坐标原点时间戳（变化说明坐标系重锚定）
         std::chrono::steady_clock::time_point received_at;  // 5. 香橙派收到这帧数据时的单调秒表时间
+
     };
     std::optional<LocalPositionSample> latest_local_position;  // 6. 建一个“可能为空”的盒子，刚启动时默认为空（没有有效位置）
 
+     std::optional<LocalPositionSample> hold_target;  
+     int reset_count = 0; 
+     const char* last_reset = "none";
+    
+
+//     std::optional<LocalPositionSample> hold_target;
+//     int reset_count = 0;
+
+
+    
+    
     auto local_position_subscription =  // 7. 用 auto 让编译器自动推导订阅器智能指针类型，并持有它防止失效
         node->create_subscription<px4_msgs::msg::VehicleLocalPosition>(  // 8. 在 node 节点上订阅 PX4 本地位置话题
             "/fmu/out/vehicle_local_position",  // 9. 话题名（已在 fc01_reader 实机验通）
             rclcpp::SensorDataQoS(),  // 10. 传感器 QoS（尽力传输、不重传，兼容 PX4 串口链路）
-            [&latest_local_position](  // 11. 匿名回调函数；& 表示“按引用捕获”，允许回调直接改写外面的 latest_local_position 盒子
+            [&latest_local_position, &hold_target, &reset_count,&last_reset](  // 11. 匿名回调函数；& 表示“按引用捕获”，允许回调直接改写外面的 latest_local_position 盒子
                 px4_msgs::msg::VehicleLocalPosition::ConstSharedPtr msg) {  // 12. 收到一帧只读的位置消息指针 msg
                             if (!msg->xy_valid || !msg->z_valid ||              // 1. 只要水平或高度定位绿灯任意一盏熄灭
                                 !std::isfinite(msg->x) || !std::isfinite(msg->y) ||  // 2. 或者 x、y 出现了 NaN（非数字）/ Inf（无穷大）坏数
                                 !std::isfinite(msg->z)) {                       // 3. 或者 z 出现了 NaN / Inf 坏数，就进大括号清空 latest_local_position 并退出                   
                                      latest_local_position.reset();  // 14. 立刻把盒子清空，绝不沿用上一帧旧坐标
-                    return;  // 15. 结束本次回调
+                                  
+                                     if (hold_target) {
+                                                    hold_target.reset();
+                                                    ++reset_count;
+                                                    last_reset = "invalid";
+                                                      }
+
+                                     return;  // 15. 结束本次回调
                 }
                 latest_local_position = LocalPositionSample{  // 16. 两盏绿灯全亮时，把最新坐标和当前收包时刻打包塞进盒子
                     msg->x,
                     msg->y,
                     msg->z,
+                    msg->xy_reset_counter,
+                    msg->z_reset_counter,
+                    msg->ref_timestamp,
                     std::chrono::steady_clock::now()
                 };
             });
 
-//
-            std::optional<LocalPositionSample> hold_target;  // 1. 建一个“可能为空”的盒子，用来存锁存后的固定保持目标（刚启动默认为空）
-            int reset_count = 0;                             // 2. 重置计数器：记录“已经锁存过的目标，中途因为断流/失效被清空”的次数
+
             constexpr float unset = std::numeric_limits<float>::quiet_NaN();  // 3. 编译期常量 NaN，用来明确告诉 PX4“这个字段我留空不管”
+
+            enum class MissionState { ReadyWaitArm, Takeoff, Hover };
+            MissionState mission_state = MissionState::ReadyWaitArm;
+            float takeoff_goal_z = unset;
+            constexpr float takeoff_height_m = 1.5f;     // 起飞高度 1.5 米
+            constexpr float climb_step_m = 0.08f;        // 每 100ms 抬升 0.08 米（名义 0.5 m/s）
+            constexpr float arrival_tolerance_m = 0.15f; // 到高判定容差
+            float takeoff_start_z = unset;
+            float climbed_m = 0.0f;
+            constexpr float max_z_lead_m = 1.0f;  // 目标高度最多超前机身 0.5 m
+
 
             const auto position_is_fresh = [&latest_local_position]() {  // 4. 定义一个只读小工具函数（lambda），按引用(&)盯着外面的 latest_local_position
         return latest_local_position.has_value() &&              // 5. 条件一：盒子里确实装着有效位置（&& 短路保护，为空时绝不执行下一行）
@@ -174,6 +208,41 @@ int main(int argc, char *argv[])
                        latest_local_position->received_at <      // 7. 减去这帧数据的收包时刻
                    std::chrono::seconds(1);                      // 8. 耗时严格小于 1 秒才算“新鲜”，否则返回 false（过期）
     };
+
+            struct VehicleStatusSample {  // 装飞控模式和解锁状态的快照
+        std::uint8_t nav_state;     // 当前飞行模式（14 = Offboard）
+        std::uint8_t arming_state;  // 解锁状态（常见 1 = 未解锁，2 = 已解锁）
+        std::chrono::steady_clock::time_point received_at;
+    };
+    std::optional<VehicleStatusSample> latest_status;
+
+    const auto status_is_fresh = [&latest_status]() {
+        return latest_status.has_value() &&
+               std::chrono::steady_clock::now() - latest_status->received_at <
+                   std::chrono::seconds(3);  // 状态包频率较低，保鲜时间放宽到 3 秒
+    };
+
+    auto status_subscription =
+        node->create_subscription<px4_msgs::msg::VehicleStatus>(
+            "/fmu/out/vehicle_status_v1",  // 板上已验通的版本化话题名
+            rclcpp::SensorDataQoS(),
+            [status_is_fresh, &latest_status, &hold_target, &reset_count,&last_reset](
+                px4_msgs::msg::VehicleStatus::ConstSharedPtr msg) {
+                if (!status_is_fresh() && hold_target) {
+                    hold_target.reset();  // 状态超时后恢复，清锁并计一次重置
+                    ++reset_count;
+                    last_reset = "status_timeout";
+                } else if (msg->nav_state !=
+                           px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD) {
+                    hold_target.reset();  // 正常退出 Offboard，只清锁不计数
+                }
+                latest_status = VehicleStatusSample{
+                    msg->nav_state,
+                    msg->arming_state,
+                    std::chrono::steady_clock::now()
+                };
+            });
+
 
         auto heartbeat_publisher =                                   // 9. 创建 Offboard 控制模式心跳发布器（auto 自动推导智能指针类型）
         node->create_publisher<px4_msgs::msg::OffboardControlMode>(  // 10. 指定发送的消息类型为 OffboardControlMode
@@ -185,20 +254,127 @@ int main(int argc, char *argv[])
 
         auto timer = node->create_wall_timer(                        // 15. 创建控制主循环定时器（用系统挂钟计时）
         std::chrono::milliseconds(100),                          // 16. 触发周期 100 毫秒，即固定 10Hz 发送频率
-        [node, heartbeat_publisher, setpoint_publisher, position_is_fresh,  // 17. 按值捕获：节点指针、两个发布器指针、小工具函数（都是轻量拷贝）
-         &latest_local_position, &hold_target, &reset_count, unset]() {     // 18. 按引用(&)捕获：3个需要实时读写的共享状态；按值捕获常量 unset
+    [node, heartbeat_publisher, setpoint_publisher, position_is_fresh,
+      status_is_fresh, &latest_local_position, &latest_status, &hold_target,
+      &reset_count, &last_reset, &mission_state, &takeoff_start_z,
+      &takeoff_goal_z, &climbed_m, takeoff_height_m, climb_step_m,
+      arrival_tolerance_m, max_z_lead_m, unset]() {
             if (!position_is_fresh()) {                          // 19. 发包前先做保质期安检：如果没位置，或超过 1 秒没收到新位置
                 if (hold_target) {                               // 20. 只有在“之前已经锁存过目标”的前提下才算一次重置
                     hold_target.reset();                         // 21. 清空旧的锁存目标，绝不拿过期目标继续指挥飞控
-                    ++reset_count;                               // 22. 重置次数加 1，留痕方便排查（但不锁死节点）
+                    ++reset_count;    
+                    last_reset = "pos_timeout";              // 22. 重置次数加 1，留痕方便排查（但不锁死节点）
                 }
                 return;                                          // 23. 提前退出本次回调：既不发目标也不发心跳，安全停发
             }
 
-            // 初次收到有效位置，或定位恢复后，锁存一次当前位置。
-            if (!hold_target) {                                  // 24. 如果目标盒子目前是空的（刚启动首次有效，或断流恢复后的第一拍）
-                hold_target = latest_local_position;             // 25. 把此刻的最新坐标完整抄进 hold_target 锁存（后续每拍不再改写）
+
+
+            if (!status_is_fresh()) {
+                if (hold_target) {
+                    hold_target.reset();
+                    ++reset_count;
+                    last_reset = "status_timeout";
+                }
+                return;  // 状态未知或超时 3 秒时停发心跳和目标，防止空中漂移
             }
+
+
+
+
+
+    ////////////////////////////大胆改上/////////////////////////////////////////
+////////////////////////////大胆改上/////////////////////////////////////////
+const auto& current = *latest_local_position;
+         const bool in_offboard =
+             latest_status->nav_state ==
+             px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
+         const bool armed =
+             latest_status->arming_state ==
+             px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+
+         // 只有真正上锁时，才把任务彻底复位回 ready_wait_arm
+         if (!armed && mission_state != MissionState::ReadyWaitArm) {
+             hold_target.reset();
+             takeoff_start_z = unset;
+             takeoff_goal_z = unset;
+             climbed_m = 0.0f;
+             mission_state = MissionState::ReadyWaitArm;
+         }
+
+         LocalPositionSample target = current;
+         if (!in_offboard) {
+             hold_target.reset();
+             // 空中已解锁状态下人工切出 Offboard，下次再切回只原地悬停，防二次起飞
+             if (armed && mission_state == MissionState::Takeoff) {
+                 mission_state = MissionState::Hover;
+             }
+         } else {
+             const bool xy_changed =
+                 hold_target &&
+                 current.xy_reset_counter != hold_target->xy_reset_counter;
+             const bool z_changed =
+                 hold_target &&
+                 current.z_reset_counter != hold_target->z_reset_counter;
+             const bool ref_changed =
+                 hold_target &&
+                 current.ref_timestamp != hold_target->ref_timestamp;
+             const bool reference_changed = xy_changed || z_changed || ref_changed;
+
+             if (armed && mission_state == MissionState::ReadyWaitArm) {
+                 // 1. 已解锁首次切进 Offboard：记录起点，开始爬升 1.5 m
+                 hold_target = current;
+                 takeoff_start_z = current.z;
+                 takeoff_goal_z = current.z - takeoff_height_m;
+                 climbed_m = 0.0f;
+                 mission_state = MissionState::Takeoff;
+             } else if (!hold_target || reference_changed) {
+                 // 2. 重锁处理：区分“起飞途中正常离地重置”和“悬停/未解锁重锁”
+                 if (reference_changed) {
+                     ++reset_count;
+                     last_reset = ref_changed ? "ref" : (z_changed ? "z" : "xy");
+                 }
+
+                 if (armed && mission_state == MissionState::Takeoff) {
+                     const float prev_target_z = hold_target ? hold_target->z : current.z;
+                     hold_target = current;
+                     if (xy_changed && !z_changed && !ref_changed) {
+                         // 仅水平 xy 重置：高度基准没变，直接延续原爬升进度
+                         hold_target->z = prev_target_z;
+                     } else {
+                         // 高度 z/坐标系重置或瞬断恢复：扣除已爬高度，按剩余高度继续爬
+                         const float remaining_m =
+                             std::max(0.0f, takeoff_height_m - climbed_m);
+                         takeoff_start_z = current.z + climbed_m;
+                         takeoff_goal_z = current.z - remaining_m;
+                     }
+                 } else {
+                     hold_target = current;
+                     if (armed) {
+                         mission_state = MissionState::Hover;
+                     }
+                 }
+             }
+
+             // 3. 爬升阶段：累计已爬高度，平滑抬升目标，并限制最多超前机身 0.5 m
+             if (armed && mission_state == MissionState::Takeoff) {
+                 const float current_climbed =
+                     std::clamp(takeoff_start_z - current.z, 0.0f, takeoff_height_m);
+                 climbed_m = std::max(climbed_m, current_climbed);
+
+                 const float next_z =
+                     std::max(takeoff_goal_z, hold_target->z - climb_step_m);
+                 hold_target->z = std::max(next_z, current.z - max_z_lead_m);
+
+                 if (hold_target->z <= takeoff_goal_z + 0.001f &&
+                     std::fabs(current.z - takeoff_goal_z) <= arrival_tolerance_m) {
+                     mission_state = MissionState::Hover;
+                 }
+             }
+             target = *hold_target;
+         }
+            ////////////////////////////大胆改下//////////////////////////////////////////
+         ////////////////////////////大胆改下//////////////////////////////////////////
 
             px4_msgs::msg::OffboardControlMode heartbeat{};      // 26. 新建心跳消息并值初始化清零（所有控制开关默认全为 false）
             heartbeat.timestamp = node->get_clock()->now().nanoseconds() / 1000;  // 27. 取当前时间，把 ROS 2 纳秒除以 1000 转成 PX4 要求的微秒
@@ -206,10 +382,9 @@ int main(int argc, char *argv[])
 
             px4_msgs::msg::TrajectorySetpoint setpoint{};        // 29. 新建目标点消息并值初始化清零
             setpoint.timestamp = heartbeat.timestamp;            // 30. 复用同一微秒时间戳，让目标点和心跳时间完全对齐
-            setpoint.position[0] = hold_target->x;               // 31. 填入锁存目标的北向坐标（NED 的 N，米）
-            setpoint.position[1] = hold_target->y;               // 32. 填入锁存目标的东向坐标（NED 的 E，米）
-            setpoint.position[2] = hold_target->z;               // 33. 填入锁存目标的地向坐标（NED 的
-
+         setpoint.position[0] = target.x;
+         setpoint.position[1] = target.y;
+         setpoint.position[2] = target.z;
             // 这次只指定位置，其余字段用 NaN 表示未指定。
             setpoint.velocity.fill(unset);                       // 34. 速度数组 [vx, vy, vz] 全填 NaN（告诉 PX4 不指定期望速度）
             setpoint.acceleration.fill(unset);                   // 35. 加速度数组 [ax, ay, az] 全填 NaN
@@ -223,9 +398,9 @@ int main(int argc, char *argv[])
 
         auto log_timer = node->create_wall_timer(                    // 41. 创建状态播报定时器
         std::chrono::seconds(1),                                 // 42. 每隔 1 秒打印一次，避免 10Hz 刷屏看不清
-        [node, position_is_fresh, &latest_local_position, &hold_target,  // 43. 捕获节点指针、保鲜检查工具、以及三个共享状态的引用
-         &reset_count, unset]() {                                // 44. 顺手按值捕获 NaN 常量 unset
-            const LocalPositionSample unavailable{unset, unset, unset, {}};  // 45. 造一个全填 NaN 的“替身空样本”，用于没数据时占位打印 nan
+        [node, position_is_fresh, status_is_fresh, &latest_local_position,  // 43. 捕获节点指针、保鲜检查工具、以及三个共享状态的引用
+         &latest_status, &hold_target, &reset_count,&last_reset, &mission_state,unset]() {                               // 44. 顺手按值捕获 NaN 常量 unset
+        /*  const LocalPositionSample unavailable{unset, unset, unset, {}};  // 45. 造一个全填 NaN 的“替身空样本”，用于没数据时占位打印 nan
             const auto& current =                                // 46. 用常引用绑定要打印的当前位置（不额外拷贝整个结构体）
                 position_is_fresh() ? *latest_local_position : unavailable;  // 47. 数据新鲜就拆盒取最新坐标，过期/为空就借用替身打印 nan
             const auto& target = hold_target ? *hold_target : unavailable;   // 48. 目标已锁存就拆盒取固定目标，未锁存就借用替身打印 nan
@@ -237,9 +412,44 @@ int main(int argc, char *argv[])
                 current.x, current.y, current.z,                 // 53. 填入前三个 %.3f（当前实时位置）
                 hold_target ? "true" : "false",                  // 54. 填入 %s：hold_target 有值印 "true"，为空印 "false"
                 target.x, target.y, target.z, reset_count);      // 55. 填入后三个 %.3f（锁存目标）和最后的 %d（重置次数）
+*/
+        const bool status_fresh = status_is_fresh();
+         int nav = -1;
+         int arm = -1;
+         if (status_fresh) {
+             nav = latest_status->nav_state;
+             arm = latest_status->arming_state;
+         }
+
+         const bool pos_fresh = position_is_fresh();
+         const bool locked =
+             pos_fresh && status_fresh && hold_target.has_value() &&
+             nav == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
+
+         const LocalPositionSample unavailable{unset, unset, unset, 0, 0, 0, {}};
+         const auto& current = pos_fresh ? *latest_local_position : unavailable;
+         LocalPositionSample target = unavailable;
+         if (locked) {
+             target = *hold_target;
+         } else if (pos_fresh && status_fresh) {
+             target = current;
+         }
+
+        const char* state_name = "ready_wait_arm";
+      if (mission_state == MissionState::Takeoff) {
+          state_name = "takeoff";
+      } else if (mission_state == MissionState::Hover) {
+          state_name = "hover";
+      }
+
+      RCLCPP_INFO(
+          node->get_logger(),
+          "nav=%d arm=%d state=%s current=(%.3f, %.3f, %.3f) m locked=%s "
+          "target=(%.3f, %.3f, %.3f) m resets=%d last_reset=%s",
+          nav, arm, state_name, current.x, current.y, current.z,
+          locked ? "true" : "false",
+          target.x, target.y, target.z, reset_count, last_reset);
         });
-
-
 
 
 
