@@ -136,7 +136,7 @@ void CameraSource::threadLoop() {
     }
 
     if (config_.flip_horizontal) {
-      cv::flip(frame, frame, 1);
+      cv::flip(frame, frame, -1);
     }
 
     const int64_t stamp_ns = nowNs();

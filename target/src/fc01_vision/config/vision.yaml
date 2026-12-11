@@ -19,7 +19,7 @@
     frame_height: 480
     frame_fps: 120
     use_mjpg: true
-    flip_horizontal: false
+    flip_horizontal: true
     # V4L2 缓冲区数量。这块 UVC 相机在 buffer_size=1 时会掉一半帧率
     # （120 -> 60 fps），4 才能跑满 120；只保留最新帧的取流循环不受影响。
     buffer_size: 4
