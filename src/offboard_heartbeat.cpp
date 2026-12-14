@@ -271,11 +271,61 @@ std::optional<VisionSample> latest_vision;
 
             constexpr float unset = std::numeric_limits<float>::quiet_NaN();  // 3. 编译期常量 NaN，用来明确告诉 PX4“这个字段我留空不管”
 
-            enum class MissionState { ReadyWaitArm, Takeoff, Hover };
+            enum class MissionState { ReadyWaitArm, Takeoff, Hover,Dash,PostHold};
             MissionState mission_state = MissionState::ReadyWaitArm;
             bool takeoff_completed = false;
-            constexpr bool enable_vision_control = false;
-            constexpr float standoff_m = 1.5f;
+            constexpr bool enable_vision_control = true;
+///////////////////////////////////////////////////////////////////////////////////////////            
+            constexpr float vision_deadband_m = 0.08f;
+            constexpr float vision_max_step_xy_m = 0.1f;
+            constexpr float vision_max_step_z_m = 0.05f;
+            std::optional<std::uint8_t> vision_heading_reset;
+            bool vision_active = false;
+/////////////////////////////////////////////////////////////////////////////////////////// 
+
+///////////////////////////////////////////////////////////////////////////新增冲刺功能2026年12月13日////////////////////////////////////
+            constexpr float dash_trigger_x_m = 0.70f;
+            constexpr float dash_trigger_yz_m = 0.22f;
+            constexpr int dash_confirm_needed = 2;    // 连续 2 拍（0.2s）居中确认
+            constexpr float dash_step_m = 0.08f;      // 每拍前推 0.08m（等效 0.8 m/s）
+            constexpr int dash_max_ticks = 9;         // 顶 7 拍（0.7s，共 0.56m）
+
+            int dash_confirm_ticks = 0;
+            int dash_ticks = 0;
+            float dash_dir_x = 0.0f;
+            float dash_dir_y = 0.0f;
+            float dash_lock_z = unset;
+            const auto state_text = [](MissionState state) {
+            switch (state) {
+                case MissionState::ReadyWaitArm: return "ready_wait_arm";
+                case MissionState::Takeoff:      return "takeoff";
+                case MissionState::Hover:        return "hover";
+                case MissionState::Dash:         return "dash";
+                case MissionState::PostHold:     return "post_hold";
+            }
+            return "unknown";
+                                                           };
+
+        const auto change_state =
+            [&mission_state, &hold_target, &reset_count, state_text, unset,
+            logger = node->get_logger()](MissionState next, const char* reason) {
+                if (mission_state == next) return;
+                RCLCPP_INFO(
+                    logger,
+                    "[EVENT] %s -> %s reason=%s target=(%.3f, %.3f, %.3f) resets=%d",
+                    state_text(mission_state), state_text(next), reason,
+                    hold_target ? hold_target->x : unset,
+                    hold_target ? hold_target->y : unset,
+                    hold_target ? hold_target->z : unset,
+                    reset_count);
+                mission_state = next;
+            };
+///////////////////////////////////////////////////////////////////////////新增冲刺功能2026年12月13日////////////////////////////////////
+
+
+
+
+            constexpr float standoff_m = 0.0f;//这个是离目标点的水平偏移量，正数表示在目标点前方停留，负数表示在目标点后方停留
             float takeoff_goal_z = unset;
             constexpr float takeoff_height_m = 1.5f;     // 起飞高度 1.5 米
             constexpr float climb_step_m = 0.08f;        // 每 100ms 抬升 0.08 米（名义 0.5 m/s）
@@ -343,11 +393,42 @@ std::optional<VisionSample> latest_vision;
 
         auto timer = node->create_wall_timer(                        // 15. 创建控制主循环定时器（用系统挂钟计时）
         std::chrono::milliseconds(100),                          // 16. 触发周期 100 毫秒，即固定 10Hz 发送频率
-    [node, heartbeat_publisher, setpoint_publisher, position_is_fresh,
-      status_is_fresh, &latest_local_position, &latest_status, &hold_target,
-      &reset_count, &last_reset, &mission_state,&takeoff_completed, &takeoff_start_z,
-      &takeoff_goal_z, &climbed_m, takeoff_height_m, climb_step_m,
-      arrival_tolerance_m, max_z_lead_m, unset]() {
+        [node, heartbeat_publisher, setpoint_publisher, position_is_fresh,
+        status_is_fresh, vision_is_fresh, change_state, &latest_local_position,
+        &latest_status, &hold_target, &reset_count, &last_reset, &mission_state,
+        &takeoff_completed, &takeoff_start_z, &takeoff_goal_z, &climbed_m,
+        &latest_vision, &vision_heading_reset, &vision_active,
+        &dash_confirm_ticks, &dash_ticks, &dash_dir_x, &dash_dir_y, &dash_lock_z,
+        enable_vision_control, standoff_m, vision_deadband_m,
+        vision_max_step_xy_m, vision_max_step_z_m,
+        dash_trigger_x_m, dash_trigger_yz_m, dash_confirm_needed, dash_step_m,
+        dash_max_ticks, takeoff_height_m, climb_step_m, arrival_tolerance_m,
+        max_z_lead_m, unset]() {
+            vision_active = false;
+//2026年12月13日wan22:24////////////////////////////////////////////////
+
+            const bool status_fresh = status_is_fresh();
+         const bool armed =
+             status_fresh && latest_status->arming_state ==
+                                 px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+
+         // 只有真正上锁时，才把任务彻底复位回 ready_wait_arm
+         if (status_fresh && !armed) {
+             dash_confirm_ticks = 0;
+             dash_ticks = 0;
+             takeoff_completed = false;//直接影响飞机不能飞12月12日
+             vision_heading_reset.reset();
+             if (mission_state != MissionState::ReadyWaitArm) {
+                 hold_target.reset();
+                 takeoff_start_z = unset;
+                 takeoff_goal_z = unset;
+                 climbed_m = 0.0f;
+                 change_state(MissionState::ReadyWaitArm, "disarmed");
+             }
+         }
+
+        //2026年12月13日wan22:24////////////////////////////////////////////////
+
             if (!position_is_fresh()) {                          // 19. 发包前先做保质期安检：如果没位置，或超过 1 秒没收到新位置
                 if (hold_target) {                               // 20. 只有在“之前已经锁存过目标”的前提下才算一次重置
                     hold_target.reset();                         // 21. 清空旧的锁存目标，绝不拿过期目标继续指挥飞控
@@ -359,7 +440,9 @@ std::optional<VisionSample> latest_vision;
 
 
 
-            if (!status_is_fresh()) {
+
+
+            if (!status_fresh) {
                 if (hold_target) {
                     hold_target.reset();
                     ++reset_count;
@@ -378,30 +461,41 @@ const auto& current = *latest_local_position;
          const bool in_offboard =
              latest_status->nav_state ==
              px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
-         const bool armed =
+
+
+
+/*         const bool armed =
              latest_status->arming_state ==
              px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
 
          // 只有真正上锁时，才把任务彻底复位回 ready_wait_arm
                         if (!armed) {
-                    takeoff_completed = false;
-                                     }
+                            dash_confirm_ticks = 0;
+                            dash_ticks = 0;
+                    takeoff_completed = false;//直接影响飞机不能飞12月12日
+                     vision_heading_reset.reset();                }
          if (!armed && mission_state != MissionState::ReadyWaitArm) {
              hold_target.reset();
              takeoff_start_z = unset;
              takeoff_goal_z = unset;
              climbed_m = 0.0f;
              mission_state = MissionState::ReadyWaitArm;
-         }
+         }*/
+
+
 
          LocalPositionSample target = current;
          if (!in_offboard) {
+            dash_confirm_ticks = 0;
+            dash_ticks = 0;
+
              hold_target.reset();
+             vision_heading_reset.reset();
              // 空中已解锁状态下人工切出 Offboard，下次再切回只原地悬停，防二次起飞
              takeoff_completed = false;//上面那个注释很重要！！！！！！！！！！！！！！！
              if (armed && mission_state == MissionState::Takeoff) {
-                 mission_state = MissionState::Hover;
-             }
+                change_state(MissionState::Hover, "offboard_exit_during_takeoff");
+            }
          } else {
              const bool xy_changed =
                  hold_target &&
@@ -420,8 +514,9 @@ const auto& current = *latest_local_position;
                  takeoff_start_z = current.z;
                  takeoff_goal_z = current.z - takeoff_height_m;
                  climbed_m = 0.0f;
-                 mission_state = MissionState::Takeoff;
-             } else if (!hold_target || reference_changed) {
+                change_state(MissionState::Takeoff, "takeoff_start");
+                } else if (!hold_target || reference_changed) {
+                vision_heading_reset.reset();
                  // 2. 重锁处理：区分“起飞途中正常离地重置”和“悬停/未解锁重锁”
                  if (reference_changed) {
                      ++reset_count;
@@ -444,10 +539,17 @@ const auto& current = *latest_local_position;
                  } else {
                      hold_target = current;
                      if (armed) {
-                         mission_state = MissionState::Hover;
+                         if (mission_state == MissionState::Dash ||
+                             mission_state == MissionState::PostHold) {
+                             dash_confirm_ticks = 0;
+                             dash_ticks = 0;
+                             change_state(MissionState::PostHold, "dash_or_post_relock");
+                         } else {
+                             change_state(MissionState::Hover, "position_relock");
+                         }
                      }
                  }
-             }
+                }
 
              // 3. 爬升阶段：累计已爬高度，平滑抬升目标，并限制最多超前机身 0.5 m
              if (armed && mission_state == MissionState::Takeoff) {
@@ -462,9 +564,96 @@ const auto& current = *latest_local_position;
                  if (hold_target->z <= takeoff_goal_z + 0.001f &&
                      std::fabs(current.z - takeoff_goal_z) <= arrival_tolerance_m) {
                     takeoff_completed = true;
-                     mission_state = MissionState::Hover;
+                    change_state(MissionState::Hover, "takeoff_completed");                 }
+             }
+
+             // 4. 视觉位置闭环（只微调 hold_target，不改 yaw，无电子围栏）
+             if (enable_vision_control && in_offboard && armed &&
+                 mission_state == MissionState::Hover && takeoff_completed &&
+                 hold_target.has_value()) {
+                 const bool vision_ok =
+                     vision_is_fresh() && latest_vision.has_value() &&
+                     latest_vision->valid;
+                 const bool heading_ok =
+                     position_is_fresh() && std::isfinite(current.heading);
+
+                 if (vision_ok && heading_ok) {
+                     if (!vision_heading_reset.has_value() ||
+                         *vision_heading_reset != current.heading_reset_counter) {
+                         // 首次进入、重锁后或航向重置计数变化：本周期只登记，不更新
+                         vision_heading_reset = current.heading_reset_counter;
+                         dash_confirm_ticks = 0;
+                     } else {
+                         float dx = static_cast<float>(latest_vision->x) - standoff_m;
+                         float dy = static_cast<float>(latest_vision->y);
+                         float dz = static_cast<float>(latest_vision->z);
+                         if (std::fabs(dx) < vision_deadband_m) dx = 0.0f;
+                         if (std::fabs(dy) < vision_deadband_m) dy = 0.0f;
+                         if (std::fabs(dz) < vision_deadband_m) dz = 0.0f;
+
+                         if (dx != 0.0f || dy != 0.0f || dz != 0.0f) {
+                             const float c = std::cos(current.heading);
+                             const float s = std::sin(current.heading);
+                             const float d_n = c * dx - s * dy;
+                             const float d_e = s * dx + c * dy;
+                             const float d_d = dz;
+
+                             const float ex = (current.x + d_n) - hold_target->x;
+                             const float ey = (current.y + d_e) - hold_target->y;
+                             const float ez = (current.z + d_d) - hold_target->z;
+                             const float xy = std::hypot(ex, ey);
+
+                             if (std::isfinite(xy) && std::isfinite(ez)) {
+                                 const float scale = xy > vision_max_step_xy_m
+                                     ? vision_max_step_xy_m / xy : 1.0f;
+
+                                 hold_target->x += ex * scale;
+                                 hold_target->y += ey * scale;
+                                 hold_target->z += std::clamp(
+                                     ez, -vision_max_step_z_m, vision_max_step_z_m);
+                                 vision_active = true;
+                             }
+                         } else {
+                             // 目标已在死区内：守住原 hold_target，同时标记视觉在线
+                             vision_active = true;
+                         }
+                         const bool in_dash_box =
+                          (latest_vision->x > 0.05 && latest_vision->x <= dash_trigger_x_m &&
+                           std::abs(latest_vision->y) <= dash_trigger_yz_m &&
+                           std::abs(latest_vision->z) <= dash_trigger_yz_m);
+
+                      if (in_dash_box) {
+                          dash_confirm_ticks++;
+                          if (dash_confirm_ticks >= dash_confirm_needed) {
+                              dash_ticks = 0;
+                              dash_dir_x = std::cos(current.heading);
+                              dash_dir_y = std::sin(current.heading);
+                              dash_lock_z = hold_target->z;
+                              vision_active = false;
+                              change_state(MissionState::Dash, "near_aligned");
+                          }
+                      } else {
+                          dash_confirm_ticks = 0;
+                      }
+                     }
+                 }else {
+                     dash_confirm_ticks = 0;
                  }
              }
+             // 5. 末段前推（Dash）
+             if (in_offboard && armed && mission_state == MissionState::Dash &&
+                 hold_target.has_value()) {
+                 vision_active = false;
+                 hold_target->x += dash_dir_x * dash_step_m;
+                 hold_target->y += dash_dir_y * dash_step_m;
+                 hold_target->z = dash_lock_z;
+                 dash_ticks++;
+
+                 if (dash_ticks >= dash_max_ticks) {
+                     change_state(MissionState::PostHold, "dash_done");
+                 }
+             }
+
              target = *hold_target;
          }
             ////////////////////////////大胆改下//////////////////////////////////////////
@@ -494,8 +683,8 @@ const auto& current = *latest_local_position;
         std::chrono::seconds(1),                                 // 42. 每隔 1 秒打印一次，避免 10Hz 刷屏看不清
         [node, position_is_fresh, status_is_fresh, vision_is_fresh,
         &latest_local_position, &latest_status, &hold_target, &reset_count,
-        &last_reset, &mission_state, &takeoff_completed, &latest_vision,
-        enable_vision_control, standoff_m, unset]() {
+        &last_reset, &mission_state, &takeoff_completed, &latest_vision,&vision_active,
+        enable_vision_control, standoff_m, unset,state_text]() {
         /*  const LocalPositionSample unavailable{unset, unset, unset, {}};  // 45. 造一个全填 NaN 的“替身空样本”，用于没数据时占位打印 nan
             const auto& current =                                // 46. 用常引用绑定要打印的当前位置（不额外拷贝整个结构体）
                 position_is_fresh() ? *latest_local_position : unavailable;  // 47. 数据新鲜就拆盒取最新坐标，过期/为空就借用替身打印 nan
@@ -531,12 +720,19 @@ const auto& current = *latest_local_position;
              target = current;
          }
 
-        const char* state_name = "ready_wait_arm";
+      //  const char* state_name = "ready_wait_arm";
+        const char* state_name = state_text(mission_state);
+    
+    
+        /*
       if (mission_state == MissionState::Takeoff) {
           state_name = "takeoff";
       } else if (mission_state == MissionState::Hover) {
           state_name = "hover";
       }
+          */
+
+
 ///////////////////////////////////////////////大胆改上/////////////////////////////////////////////////////
             const bool vision_fresh = vision_is_fresh();
             const bool vision_valid =
@@ -583,12 +779,12 @@ const auto& current = *latest_local_position;
             RCLCPP_INFO(
                 node->get_logger(),
                 "[vision] valid=%s age=%.3fs hdg=%+.3f hdg_ok=%s hdg_rst=%u "
-                "frd=(%+.3f, %+.3f, %+.3f) d_local=(%+.3f, %+.3f, %+.3f) mode=%s",
-                vision_valid ? "true" : "false", vision_age_s, current.heading,
+                "frd=(%+.3f, %+.3f, %+.3f) d_local=(%+.3f, %+.3f, %+.3f) mode=%s vis_active=%s",                vision_valid ? "true" : "false", vision_age_s, current.heading,
                 current.heading_good_for_control ? "true" : "false",
                 static_cast<unsigned>(current.heading_reset_counter),
                 frd_x, frd_y, frd_z, d_n, d_e, d_d,
-                enable_vision_control ? "ctrl" : "obs");
+                enable_vision_control ? "ctrl" : "obs",
+                vision_active ? "true" : "false");
 });
 //////////////////////////////////////////大胆改下/////////////////////////////////////////////////////
         
