@@ -1,6 +1,7 @@
 // Synthetic-image self test for vision_core. No ROS, no camera required.
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,7 @@
 
 #include "fc01_vision/color_detector.hpp"
 #include "fc01_vision/target_estimator.hpp"
+#include "fc01_vision/tuning_window.hpp"
 #include "fc01_vision/vision_pipeline.hpp"
 
 namespace {
@@ -190,6 +192,62 @@ void testStaleness() {
   check(!long_gap.detected, "long dropout is not detected");
 }
 
+void testTuningInheritance() {
+  const std::string path = "/tmp/fc01_vision_tuning_selftest.yaml";
+  {
+    std::ofstream file(path, std::ios::out | std::ios::trunc);
+    file << "# Auto-saved tuning values\n"
+            "/**:\n"
+            "  ros__parameters:\n"
+            "    hsv_ranges:\n"
+            "      - \"5,100,60,240,40,200\"\n"
+            "    blur_kernel: 7\n"
+            "    morph_kernel: 9\n"
+            "    min_area_ratio: 0.004\n"
+            "    max_area_ratio: 0.4\n"
+            "    min_width_px: 8\n"
+            "    min_height_px: 10\n"
+            "    circle_min_circularity: 0.75\n"
+            "    target_diameter_m: 0.12\n"
+            "    reject_border_touch: false\n"
+            "    target_shape: \"circle\"\n";
+  }
+
+  fc01_vision::DetectorConfig detector = redDetector();
+  fc01_vision::EstimatorConfig estimator;
+  const bool loaded = fc01_vision::loadSavedTuning(path, detector, estimator);
+  std::remove(path.c_str());
+
+  check(loaded, "saved tuning values are loaded");
+  check(detector.ranges.size() == 1, "saved tuning replaces the HSV ranges");
+  if (detector.ranges.size() == 1) {
+    const fc01_vision::HsvRange& range = detector.ranges.front();
+    check(range.h_min == 5 && range.h_max == 100, "saved tuning HSV h");
+    check(range.s_min == 60 && range.s_max == 240, "saved tuning HSV s");
+    check(range.v_min == 40 && range.v_max == 200, "saved tuning HSV v");
+  }
+  check(detector.blur_kernel == 7, "saved tuning blur kernel");
+  check(detector.morph_kernel == 9, "saved tuning morph kernel");
+  checkNear(detector.min_area_ratio, 0.004, 1e-9, "saved tuning min area");
+  checkNear(detector.max_area_ratio, 0.4, 1e-9, "saved tuning max area");
+  check(detector.min_width_px == 8, "saved tuning min width");
+  check(detector.min_height_px == 10, "saved tuning min height");
+  checkNear(detector.circle_min_circularity, 0.75, 1e-9,
+            "saved tuning circularity");
+  checkNear(estimator.target_diameter_m, 0.12, 1e-9,
+            "saved tuning target diameter");
+  check(!detector.reject_border_touch, "saved tuning border flag");
+  check(detector.shape == "circle", "saved tuning target shape");
+
+  fc01_vision::DetectorConfig untouched = redDetector();
+  fc01_vision::EstimatorConfig untouched_estimator;
+  const bool missing = fc01_vision::loadSavedTuning(
+      "/tmp/fc01_vision_selftest_missing.yaml", untouched,
+      untouched_estimator);
+  check(!missing, "missing tuning file is ignored");
+  check(untouched.ranges.size() == 2, "missing tuning file keeps defaults");
+}
+
 }  // namespace
 
 int main() {
@@ -197,6 +255,7 @@ int main() {
   testCircleDetectionAndRange();
   testBearingOnlyWithoutSize();
   testStaleness();
+  testTuningInheritance();
 
   if (g_failures == 0) {
     std::printf("\nAll vision_core self tests passed.\n");

@@ -8,6 +8,16 @@
 
 namespace fc01_vision {
 
+// Applies the values written by a previous tuning session to `detector` and
+// `estimator`. The file is the `/**` ros__parameters YAML produced by
+// TuningWindow::saveToFile(); unknown keys and comments are ignored and
+// out-of-range values are clamped to the slider limits.
+//
+// Returns true when at least one recognized value was applied. A missing or
+// unreadable file leaves both configs untouched and returns false.
+bool loadSavedTuning(const std::string& path, DetectorConfig& detector,
+                     EstimatorConfig& estimator);
+
 // OpenCV-highgui tuning window: the annotated camera preview plus sliders for
 // the HSV threshold, blob filters and target size. Values are polled once per
 // frame and pushed into the pipeline only when they change, so the detection
@@ -27,9 +37,12 @@ class TuningWindow {
   // Returns false (and logs why) when no GUI is available.
   //
   // When `save_path` is non-empty, every slider change (and the final values
-  // on destruction) is written to that file as a `/**` ros__parameters YAML,
-  // so the tuning survives a restart. Empty disables saving.
-  bool create(const std::string& window_name, const VisionPipeline& pipeline,
+  // on destruction) is written to that file as a `/**` ros__parameters YAML.
+  // If that file already exists, its recognized values are applied to the
+  // pipeline before the trackbars are built, so the sliders start from the
+  // last modified values instead of the YAML defaults. Empty disables both
+  // loading and saving.
+  bool create(const std::string& window_name, VisionPipeline& pipeline,
               const std::string& save_path = "");
 
   bool created() const { return created_; }

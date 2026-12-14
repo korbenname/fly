@@ -1,11 +1,18 @@
 #include "fc01_vision/tuning_window.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
@@ -28,7 +35,256 @@ std::string shapeName(int mode) {
   }
 }
 
+std::string trim(std::string text) {
+  const std::string::size_type begin = text.find_first_not_of(" \t\r\n");
+  if (begin == std::string::npos) {
+    return {};
+  }
+  const std::string::size_type end = text.find_last_not_of(" \t\r\n");
+  return text.substr(begin, end - begin + 1);
+}
+
+std::string stripComment(const std::string& line) {
+  // Our saved values never contain '#', so the first one starts a comment.
+  const std::string::size_type comment = line.find('#');
+  return comment == std::string::npos ? line : line.substr(0, comment);
+}
+
+std::string unquote(const std::string& text) {
+  const std::string value = trim(text);
+  if (value.size() >= 2 &&
+      ((value.front() == '"' && value.back() == '"') ||
+       (value.front() == '\'' && value.back() == '\''))) {
+    return value.substr(1, value.size() - 2);
+  }
+  return value;
+}
+
+std::string lowercase(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return text;
+}
+
+bool parseDouble(const std::string& text, double& value) {
+  const std::string trimmed = trim(text);
+  if (trimmed.empty()) {
+    return false;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const double parsed = std::strtod(trimmed.c_str(), &end);
+  if (end == trimmed.c_str() || *end != '\0' || errno == ERANGE ||
+      !std::isfinite(parsed)) {
+    return false;
+  }
+  value = parsed;
+  return true;
+}
+
+bool parseInt(const std::string& text, int& value) {
+  const std::string trimmed = trim(text);
+  if (trimmed.empty()) {
+    return false;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(trimmed.c_str(), &end, 10);
+  if (end == trimmed.c_str() || *end != '\0' || errno == ERANGE ||
+      parsed < INT_MIN || parsed > INT_MAX) {
+    return false;
+  }
+  value = static_cast<int>(parsed);
+  return true;
+}
+
+bool parseBool(const std::string& text, bool& value) {
+  const std::string lowered = lowercase(unquote(text));
+  if (lowered == "true" || lowered == "1") {
+    value = true;
+    return true;
+  }
+  if (lowered == "false" || lowered == "0") {
+    value = false;
+    return true;
+  }
+  return false;
+}
+
+// Parses one `"h0,h1,s0,s1,v0,v1"` entry. The saved format stores one
+// contiguous range per list item; the slider window edits the first item.
+bool parseHsvRange(const std::string& text, HsvRange& range) {
+  std::vector<int> values;
+  std::stringstream stream(unquote(text));
+  std::string item;
+  while (std::getline(stream, item, ',')) {
+    int value = 0;
+    if (!parseInt(item, value)) {
+      return false;
+    }
+    values.push_back(value);
+  }
+  if (values.size() != 6) {
+    return false;
+  }
+  for (int value : values) {
+    if (value < 0 || value > 255) {
+      return false;
+    }
+  }
+  if (values[0] > 180 || values[1] > 180) {
+    return false;
+  }
+  range.h_min = std::min(values[0], values[1]);
+  range.h_max = std::max(values[0], values[1]);
+  range.s_min = std::min(values[2], values[3]);
+  range.s_max = std::max(values[2], values[3]);
+  range.v_min = std::min(values[4], values[5]);
+  range.v_max = std::max(values[4], values[5]);
+  return true;
+}
+
+int clampInt(int value, int low, int high) {
+  return std::max(low, std::min(high, value));
+}
+
+int clampKernel(int value) {
+  // Trackbar range is 1..15; oddKernel(15) is still 15.
+  return oddKernel(clampInt(value, 1, 15));
+}
+
 }  // namespace
+
+bool loadSavedTuning(const std::string& path, DetectorConfig& detector,
+                     EstimatorConfig& estimator) {
+  if (path.empty()) {
+    return false;
+  }
+  std::ifstream file(path);
+  if (!file) {
+    return false;
+  }
+
+  bool applied = false;
+  bool in_hsv_list = false;
+  bool have_hsv = false;
+  std::vector<HsvRange> ranges;
+
+  std::string line;
+  while (std::getline(file, line)) {
+    const std::string raw = trim(stripComment(line));
+    if (raw.empty()) {
+      continue;
+    }
+
+    if (raw.front() == '-') {
+      if (in_hsv_list) {
+        HsvRange range;
+        if (parseHsvRange(trim(raw.substr(1)), range)) {
+          ranges.push_back(range);
+          have_hsv = true;
+        }
+      }
+      continue;
+    }
+    in_hsv_list = false;
+
+    const std::string::size_type colon = raw.find(':');
+    if (colon == std::string::npos) {
+      continue;
+    }
+    const std::string key = trim(raw.substr(0, colon));
+    const std::string value = trim(raw.substr(colon + 1));
+
+    if (key == "hsv_ranges") {
+      // `hsv_ranges:` is followed by a block list on the following lines.
+      in_hsv_list = value.empty();
+      continue;
+    }
+
+    if (key == "blur_kernel" || key == "morph_kernel") {
+      int parsed = 0;
+      if (parseInt(value, parsed)) {
+        if (key == "blur_kernel") {
+          detector.blur_kernel = clampKernel(parsed);
+        } else {
+          detector.morph_kernel = clampKernel(parsed);
+        }
+        applied = true;
+      }
+      continue;
+    }
+
+    if (key == "min_area_ratio" || key == "max_area_ratio") {
+      double parsed = 0.0;
+      if (parseDouble(value, parsed)) {
+        if (key == "min_area_ratio") {
+          detector.min_area_ratio = std::max(0.0001, std::min(1.0, parsed));
+        } else {
+          detector.max_area_ratio = std::max(0.001, std::min(1.0, parsed));
+        }
+        applied = true;
+      }
+      continue;
+    }
+
+    if (key == "min_width_px" || key == "min_height_px") {
+      int parsed = 0;
+      if (parseInt(value, parsed)) {
+        if (key == "min_width_px") {
+          detector.min_width_px = clampInt(parsed, 0, 200);
+        } else {
+          detector.min_height_px = clampInt(parsed, 0, 200);
+        }
+        applied = true;
+      }
+      continue;
+    }
+
+    if (key == "circle_min_circularity") {
+      double parsed = 0.0;
+      if (parseDouble(value, parsed)) {
+        detector.circle_min_circularity = std::max(0.0, std::min(1.0, parsed));
+        applied = true;
+      }
+      continue;
+    }
+
+    if (key == "target_diameter_m") {
+      double parsed = 0.0;
+      if (parseDouble(value, parsed)) {
+        estimator.target_diameter_m = std::max(0.0, std::min(2.0, parsed));
+        applied = true;
+      }
+      continue;
+    }
+
+    if (key == "reject_border_touch") {
+      bool parsed = false;
+      if (parseBool(value, parsed)) {
+        detector.reject_border_touch = parsed;
+        applied = true;
+      }
+      continue;
+    }
+
+    if (key == "target_shape") {
+      const std::string parsed = lowercase(unquote(value));
+      if (parsed == "auto" || parsed == "rect" || parsed == "circle") {
+        detector.shape = parsed;
+        applied = true;
+      }
+      continue;
+    }
+  }
+
+  if (have_hsv && !ranges.empty()) {
+    detector.ranges = ranges;
+    applied = true;
+  }
+  return applied;
+}
 
 TuningWindow::~TuningWindow() {
   if (created_ && dirty_) {
@@ -37,11 +293,26 @@ TuningWindow::~TuningWindow() {
 }
 
 bool TuningWindow::create(const std::string& window_name,
-                          const VisionPipeline& pipeline,
+                          VisionPipeline& pipeline,
                           const std::string& save_path) {
   window_name_ = window_name;
   controls_name_ = window_name + " (sliders)";
   save_path_ = save_path;
+  // Inherit the last slider values before the trackbars are created, so a
+  // restart starts from the values the operator actually tuned instead of
+  // the YAML defaults. A missing file is the normal first-run case.
+  if (!save_path_.empty() && std::ifstream(save_path_).good()) {
+    DetectorConfig detector = pipeline.detectorConfig();
+    EstimatorConfig estimator = pipeline.estimatorConfig();
+    if (loadSavedTuning(save_path_, detector, estimator)) {
+      pipeline.setDetectorConfig(detector);
+      pipeline.setEstimatorConfig(estimator);
+      std::cerr << "tuning values inherited from " << save_path_ << std::endl;
+    } else {
+      std::cerr << "ignoring unreadable tuning values in " << save_path_
+                << std::endl;
+    }
+  }
   try {
     // Preview and controls are separate windows: trackbars are drawn below
     // the window image, so keeping them on the preview made it 1360 px tall
