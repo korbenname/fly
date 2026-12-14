@@ -91,9 +91,11 @@
     show_tuning_window: false
     publish_debug_image: false
     debug_image_topic: "/fc01/vision/debug_image"
-    # 滑条调好的值自动写到这里（空 = 不保存）。每次拖动都会更新，关闭节点时
-    # 再写一次最终值；在预览窗口按 s 也可以手动保存。文件是 /** 通配的
-    # ros__parameters YAML，可以把内容合并进本文件，或作为额外 --params-file。
+    # 滑条调好的值自动写到这里（空 = 不加载也不保存）。每次拖动都会更新，
+    # 关闭节点时再写一次最终值；在预览窗口按 s 也可以手动保存。下次打开滑条
+    # 窗口时，如果文件存在会先继承其中的值，滑条从上次修改后的位置开始。
+    # 文件是 /** 通配的 ros__parameters YAML，也可以合并进本文件或作为额外
+    # --params-file。
     tuning_output_path: /tmp/fc01_vision_tuned.yaml
 
     # ---- 估计无效时协方差用的兜底值 ---------------------------------------

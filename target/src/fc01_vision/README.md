@@ -255,16 +255,18 @@ ros2 run camera_calibration cameracalibrator \
 `target_width_m/target_height_m`（矩形）或 `target_diameter_m`（圆）必须与实际目标一致。
 尺寸填 0 时节点仍会检测并给出方位角，但 `position_valid=false`，不会输出可用位置。
 
-### 4. 滑条调参结果自动保存
+### 4. 滑条调参结果自动保存与继承
 
 滑条的值不再只活在本次运行里。`tuning_output_path` 非空时：
 
+- **滑条窗口启动时，如果该文件已存在，会先加载并应用其中的值**，滑条从
+  上一次修改后的位置开始，而不是 `vision.yaml` 的默认值；
 - 每次拖动滑条都会把当前值写入该文件；
 - 节点退出时再写一次最终值；
 - 在预览窗口按 **s** 也可以手动保存。
 
-默认写到 `/tmp/fc01_vision_tuned.yaml`（设为空字符串关闭）。文件格式是
-`/**` 通配的 `ros__parameters` YAML，可以直接作为额外参数文件：
+默认写到 `/tmp/fc01_vision_tuned.yaml`（设为空字符串关闭加载和保存）。
+文件格式是 `/**` 通配的 `ros__parameters` YAML，可以直接作为额外参数文件：
 
 ```bash
 ros2 run fc01_vision fc01_vision_node --ros-args \
